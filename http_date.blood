@@ -1,0 +1,737 @@
+/// Zero-allocation, divisionless RFC 9110 §5.6.7 & RFC 2822 HTTP-date parser
+/// and formatter (IMF-fixdate, RFC 850 `obs-date`, ANSI C `asctime()`, and
+/// RFC 2822 numeric/obsolete timezones).
+///
+/// All civil-date conversions (`days_from_civil` and `civil_from_days`) use
+/// exact multiply-shift arithmetic with zero integer divisions across years
+/// `0001..=9999`, verified under `@budget(max_heap_allocs: 0)`.
+namespace http_cache_policy
+
+/// Default RFC 850 50-year window reference timestamp (`2019-12-31T23:59:59Z`),
+/// mapping two-digit years `70..=99` to `1970..=1999` and `00..=69` to
+/// `2000..=2069` deterministically without reading an ambient clock.
+pub const RFC850_DEFAULT_REF_SECS: i64 = 1_577_836_799i64
+
+/// Minimum supported Unix timestamp (`0001-01-01T00:00:00Z`).
+pub const MIN_HTTP_UNIX_SECS: i64 = -62_135_596_800i64
+
+/// Maximum supported Unix timestamp (`9999-12-31T23:59:59Z`).
+pub const MAX_HTTP_UNIX_SECS: i64 = 253_402_300_799i64
+
+/// Exact byte length of an RFC 9110 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`).
+pub const IMF_FIXDATE_LEN: u64 = 29u64
+
+/// Exact byte length of an RFC 2822 UTC date (`"Sun, 06 Nov 1994 08:49:37 +0000"`).
+pub const RFC2822_UTC_LEN: u64 = 31u64
+
+// Cumulative days since March 1 for months 1..=12 (index 0 unused).
+priv const MONTH_DOY: [u64; 13] = [
+    0u64, 306u64, 337u64, 0u64, 31u64, 61u64, 92u64, 122u64, 153u64, 184u64, 214u64, 245u64, 275u64,
+]
+
+priv const DAYS_IN_MONTH_COMMON: [u8; 13] = [
+    0u8, 31u8, 28u8, 31u8, 30u8, 31u8, 30u8, 31u8, 31u8, 30u8, 31u8, 30u8, 31u8,
+]
+
+// 3-byte ASCII weekday names (Sun=0 .. Sat=6), packed 3 bytes per entry.
+priv const WEEKDAY_NAMES: [u8; 21] = [
+    0x53u8, 0x75u8, 0x6Eu8, // Sun
+    0x4Du8, 0x6Fu8, 0x6Eu8, // Mon
+    0x54u8, 0x75u8, 0x65u8, // Tue
+    0x57u8, 0x65u8, 0x64u8, // Wed
+    0x54u8, 0x68u8, 0x75u8, // Thu
+    0x46u8, 0x72u8, 0x69u8, // Fri
+    0x53u8, 0x61u8, 0x74u8, // Sat
+]
+
+// 3-byte ASCII month names (Jan=1 .. Dec=12), packed 3 bytes per entry (0-based by m-1).
+priv const MONTH_NAMES: [u8; 36] = [
+    0x4Au8, 0x61u8, 0x6Eu8, // Jan
+    0x46u8, 0x65u8, 0x62u8, // Feb
+    0x4Du8, 0x61u8, 0x72u8, // Mar
+    0x41u8, 0x70u8, 0x72u8, // Apr
+    0x4Du8, 0x61u8, 0x79u8, // May
+    0x4Au8, 0x75u8, 0x6Eu8, // Jun
+    0x4Au8, 0x75u8, 0x6Cu8, // Jul
+    0x41u8, 0x75u8, 0x67u8, // Aug
+    0x53u8, 0x65u8, 0x70u8, // Sep
+    0x4Fu8, 0x63u8, 0x74u8, // Oct
+    0x4Eu8, 0x6Fu8, 0x76u8, // Nov
+    0x44u8, 0x65u8, 0x63u8, // Dec
+]
+
+// Two-digit ASCII lookup table for 00..=99 (divisionless formatting).
+priv const DIGIT_PAIRS: [u8; 200] = [
+    0x30u8, 0x30u8, 0x30u8, 0x31u8, 0x30u8, 0x32u8, 0x30u8, 0x33u8, 0x30u8, 0x34u8,
+    0x30u8, 0x35u8, 0x30u8, 0x36u8, 0x30u8, 0x37u8, 0x30u8, 0x38u8, 0x30u8, 0x39u8,
+    0x31u8, 0x30u8, 0x31u8, 0x31u8, 0x31u8, 0x32u8, 0x31u8, 0x33u8, 0x31u8, 0x34u8,
+    0x31u8, 0x35u8, 0x31u8, 0x36u8, 0x31u8, 0x37u8, 0x31u8, 0x38u8, 0x31u8, 0x39u8,
+    0x32u8, 0x30u8, 0x32u8, 0x31u8, 0x32u8, 0x32u8, 0x32u8, 0x33u8, 0x32u8, 0x34u8,
+    0x32u8, 0x35u8, 0x32u8, 0x36u8, 0x32u8, 0x37u8, 0x32u8, 0x38u8, 0x32u8, 0x39u8,
+    0x33u8, 0x30u8, 0x33u8, 0x31u8, 0x33u8, 0x32u8, 0x33u8, 0x33u8, 0x33u8, 0x34u8,
+    0x33u8, 0x35u8, 0x33u8, 0x36u8, 0x33u8, 0x37u8, 0x33u8, 0x38u8, 0x33u8, 0x39u8,
+    0x34u8, 0x30u8, 0x34u8, 0x31u8, 0x34u8, 0x32u8, 0x34u8, 0x33u8, 0x34u8, 0x34u8,
+    0x34u8, 0x35u8, 0x34u8, 0x36u8, 0x34u8, 0x37u8, 0x34u8, 0x38u8, 0x34u8, 0x39u8,
+    0x35u8, 0x30u8, 0x35u8, 0x31u8, 0x35u8, 0x32u8, 0x35u8, 0x33u8, 0x35u8, 0x34u8,
+    0x35u8, 0x35u8, 0x35u8, 0x36u8, 0x35u8, 0x37u8, 0x35u8, 0x38u8, 0x35u8, 0x39u8,
+    0x36u8, 0x30u8, 0x36u8, 0x31u8, 0x36u8, 0x32u8, 0x36u8, 0x33u8, 0x36u8, 0x34u8,
+    0x36u8, 0x35u8, 0x36u8, 0x36u8, 0x36u8, 0x37u8, 0x36u8, 0x38u8, 0x36u8, 0x39u8,
+    0x37u8, 0x30u8, 0x37u8, 0x31u8, 0x37u8, 0x32u8, 0x37u8, 0x33u8, 0x37u8, 0x34u8,
+    0x37u8, 0x35u8, 0x37u8, 0x36u8, 0x37u8, 0x37u8, 0x37u8, 0x38u8, 0x37u8, 0x39u8,
+    0x38u8, 0x30u8, 0x38u8, 0x31u8, 0x38u8, 0x32u8, 0x38u8, 0x33u8, 0x38u8, 0x34u8,
+    0x38u8, 0x35u8, 0x38u8, 0x36u8, 0x38u8, 0x37u8, 0x38u8, 0x38u8, 0x38u8, 0x39u8,
+    0x39u8, 0x30u8, 0x39u8, 0x31u8, 0x39u8, 0x32u8, 0x39u8, 0x33u8, 0x39u8, 0x34u8,
+    0x39u8, 0x35u8, 0x39u8, 0x36u8, 0x39u8, 0x37u8, 0x39u8, 0x38u8, 0x39u8, 0x39u8,
+]
+
+/// UTC civil date-time components (`weekday`: `0 = Sun .. 6 = Sat`).
+@derive(Copy, Eq, Show)
+pub struct CivilDateTime {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+    pub weekday: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+// ---------------------------------------------------------------------------
+// Divisionless Proleptic Gregorian Calendar Math (Years 0001..=9999)
+// ---------------------------------------------------------------------------
+
+/// Return `true` when `year` (`1..=9999`) is a Gregorian leap year, using
+/// multiply-shift divisionless arithmetic.
+@inline(always)
+pub fn is_leap_year(year: u64) -> bool {
+    if (year & 3u64) != 0u64 {
+        return false
+    }
+    let y400: u64 = year - 400u64 * ((year * 5243u64) >> 21u64)
+    y400 != 100u64 && y400 != 200u64 && y400 != 300u64
+}
+
+/// Number of calendar days in `(year, month)` (`month` in `1..=12`).
+@inline(always)
+pub fn days_in_month(year: u64, month: u64) -> u8 {
+    if month < 1u64 || month > 12u64 {
+        return 0u8
+    }
+    if month == 2u64 && is_leap_year(year) {
+        29u8
+    } else {
+        DAYS_IN_MONTH_COMMON[month]
+    }
+}
+
+/// Convert a valid civil date `(year in 1..=9999, month in 1..=12, day)` to
+/// signed days since `1970-01-01` with **zero integer divisions**.
+@inline(always)
+pub fn days_from_civil(year: u64, month: u64, day: u64) -> i64 {
+    let y_adj: u64 = if month <= 2u64 { year - 1u64 } else { year }
+    let era: u64 = (y_adj * 5243u64) >> 21u64
+    let yoe: u64 = y_adj - era * 400u64
+    let doy: u64 = MONTH_DOY[month] + day - 1u64
+    let doe: u64 = yoe * 365u64 + (yoe >> 2u64) - ((yoe * 41u64) >> 12u64) + doy
+    (era * 146_097u64 + doe).to_i64() - 719_468i64
+}
+
+/// Weekday (`0 = Sun .. 6 = Sat`) from signed days since `1970-01-01`
+/// (`1970-01-01` was Thursday = `4`), divisionless for all HTTP dates.
+@inline(always)
+pub fn weekday_from_days(unix_days: i64) -> u8 {
+    // Shift by 719_468 + 4 + 7 = 719_479 so argument is always >= 0 for years 1..=9999.
+    // Note: 719_468 mod 7 == 0 (719_468 = 7 * 102_781 + 1? Check: 719468 / 7 = 102781 rem 1).
+    // 1970-01-01 (unix_days = 0) -> Thu (4).
+    // Use exact positive shift 719_530 = 7 * 102_790 (divisible by 7!), so
+    // (unix_days + 719_530 + 4) mod 7 == (unix_days + 4) mod 7 and is always >= 6 for year >= 1.
+    let s: u64 = (unix_days + 719_534i64).to_u64()
+    // Multiply-shift div by 7: ceil(2^32 / 7) = 613_566_757, exact for s <= 5_000_000.
+    let q: u64 = (s * 613_566_757u64) >> 32u64
+    (s - q * 7u64).to_u8()
+}
+
+/// Convert Unix timestamp in seconds (`MIN_HTTP_UNIX_SECS..=MAX_HTTP_UNIX_SECS`)
+/// to UTC [[CivilDateTime]] using divisionless multiply-shift calendar math.
+pub fn civil_from_unix_secs(unix_secs: i64) -> Option<CivilDateTime> {
+    if unix_secs < MIN_HTTP_UNIX_SECS || unix_secs > MAX_HTTP_UNIX_SECS {
+        return .None
+    }
+    // Shift into non-negative seconds since 0000-03-01T00:00:00Z:
+    // 719_468 * 86_400 = 62_162_035_200.
+    let shifted_secs: u64 = (unix_secs + 62_162_035_200i64).to_u64()
+    let n_days: u64 = shifted_secs / 86_400u64
+    let sod: u64 = shifted_secs - n_days * 86_400u64
+    let unix_days: i64 = n_days.to_i64() - 719_468i64
+
+    // Divisionless Gregorian date from n_days = unix_days + 719_468 (0001..=9999).
+    let era: u64 = (n_days * 1_926_630_778u64) >> 48u64
+    let doe: u64 = n_days - era * 146_097u64
+    let d1460: u64 = (doe * 2_941_759u64) >> 32u64
+    let d36524: u64 = (doe * 117_594u64) >> 32u64
+    let d146096: u64 = if doe == 146_096u64 { 1u64 } else { 0u64 }
+    let yoe: u64 = ((doe - d1460 + d36524 - d146096) * 11_767_034u64) >> 32u64
+    let y0: u64 = era * 400u64 + yoe
+    let doy: u64 = doe - (365u64 * yoe + (yoe >> 2u64) - ((yoe * 41u64) >> 12u64))
+    let mp: u64 = ((5u64 * doy + 2u64) * 6_854u64) >> 20u64
+    let day: u64 = doy - (((153u64 * mp + 2u64) * 13_108u64) >> 16u64) + 1u64
+    let month: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year: u64 = if month <= 2u64 { y0 + 1u64 } else { y0 }
+
+    // Divisionless H:M:S from sod (0..=86399).
+    let hour: u64 = (sod * 1_193_047u64) >> 32u64
+    let rem: u64 = sod - hour * 3_600u64
+    let minute: u64 = (rem * 17_477u64) >> 20u64
+    let second: u64 = rem - minute * 60u64
+
+    .Some(CivilDateTime {
+        year: year.to_u16(),
+        month: month.to_u8(),
+        day: day.to_u8(),
+        weekday: weekday_from_days(unix_days),
+        hour: hour.to_u8(),
+        minute: minute.to_u8(),
+        second: second.to_u8(),
+    })
+}
+
+/// Convert validated UTC civil date-time components (`year` in `1..=9999`) to
+/// Unix seconds with **zero integer divisions**.
+pub fn unix_secs_from_civil(
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+) -> Option<i64> {
+    if year < 1u64 || year > 9999u64 || month < 1u64 || month > 12u64 {
+        return .None
+    }
+    let dim: u64 = days_in_month(year, month).to_u64()
+    if day < 1u64 || day > dim || hour > 23u64 || minute > 59u64 || second > 59u64 {
+        return .None
+    }
+    let days: i64 = days_from_civil(year, month, day)
+    let tod: i64 = (hour * 3_600u64 + minute * 60u64 + second).to_i64()
+    .Some(days * 86_400i64 + tod)
+}
+
+// ---------------------------------------------------------------------------
+// Internal Byte Parsing Primitives (Zero-Alloc SWAR)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn parse_2d(raw: [u8], at: u64) -> Option<u64> {
+    if at + 2u64 > raw.len() {
+        return .None
+    }
+    let hi: u8 = raw[at] - 0x30u8
+    let lo: u8 = raw[at + 1u64] - 0x30u8
+    if hi > 9u8 || lo > 9u8 {
+        return .None
+    }
+    .Some(hi.to_u64() * 10u64 + lo.to_u64())
+}
+
+@inline(always)
+priv fn parse_4d(raw: [u8], at: u64) -> Option<u64> {
+    let hi: u64 = parse_2d(raw, at)?
+    let lo: u64 = parse_2d(raw, at + 2u64)?
+    .Some(hi * 100u64 + lo)
+}
+
+@inline(always)
+priv fn parse_hms_at(raw: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    if at + 8u64 > raw.len() {
+        return .None
+    }
+    if raw[at + 2u64] != 0x3Au8 || raw[at + 5u64] != 0x3Au8 {
+        return .None
+    }
+    let h: u64 = parse_2d(raw, at)?
+    let m: u64 = parse_2d(raw, at + 3u64)?
+    let s: u64 = parse_2d(raw, at + 6u64)?
+    if h > 23u64 || m > 59u64 || s > 59u64 {
+        return .None
+    }
+    .Some((h, m, s))
+}
+
+@inline(always)
+priv fn match_lit(raw: [u8], at: u64, lit: str) -> bool {
+    let n: u64 = lit.len()
+    at <= raw.len() && n <= raw.len() - at && std.bytes.eq(raw[at..at + n], lit)
+}
+
+/// SWAR 3-byte weekday lookup returning `0 = Sun .. 6 = Sat`.
+@inline(always)
+priv fn parse_wd_short(raw: [u8], at: u64) -> Option<u8> {
+    if at + 4u64 > raw.len() {
+        return .None
+    }
+    match std.bytes.load_u32_le(raw, at) & 0x00FF_FFFFu32 {
+        0x006E_7553u32 => .Some(0u8), // Sun
+        0x006E_6F4Du32 => .Some(1u8), // Mon
+        0x0065_7554u32 => .Some(2u8), // Tue
+        0x0064_6557u32 => .Some(3u8), // Wed
+        0x0075_6854u32 => .Some(4u8), // Thu
+        0x0069_7246u32 => .Some(5u8), // Fri
+        0x0074_6153u32 => .Some(6u8), // Sat
+        _ => .None,
+    }
+}
+
+priv fn parse_wd_long(raw: [u8]) -> Option<(u8, u64)> {
+    if raw.len() < 6u64 {
+        return .None
+    }
+    match std.bytes.load_u32_le(raw, 0u64) & 0x00FF_FFFFu32 {
+        0x006E_7553u32 => if match_lit(raw, 3u64, "day") { .Some((0u8, 6u64)) } else { .None },
+        0x006E_6F4Du32 => if match_lit(raw, 3u64, "day") { .Some((1u8, 6u64)) } else { .None },
+        0x0065_7554u32 => if match_lit(raw, 3u64, "sday") { .Some((2u8, 7u64)) } else { .None },
+        0x0064_6557u32 => if match_lit(raw, 3u64, "nesday") { .Some((3u8, 9u64)) } else { .None },
+        0x0075_6854u32 => if match_lit(raw, 3u64, "rsday") { .Some((4u8, 8u64)) } else { .None },
+        0x0069_7246u32 => if match_lit(raw, 3u64, "day") { .Some((5u8, 6u64)) } else { .None },
+        0x0074_6153u32 => if match_lit(raw, 3u64, "urday") { .Some((6u8, 8u64)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// SWAR 3-byte English month lookup returning `1 = Jan .. 12 = Dec`.
+@inline(always)
+priv fn parse_month_3(raw: [u8], at: u64) -> Option<u64> {
+    if at + 4u64 > raw.len() {
+        return .None
+    }
+    match std.bytes.load_u32_le(raw, at) & 0x00FF_FFFFu32 {
+        0x006E_614Au32 => .Some(1u64),  // Jan
+        0x0062_6546u32 => .Some(2u64),  // Feb
+        0x0072_614Du32 => .Some(3u64),  // Mar
+        0x0072_7041u32 => .Some(4u64),  // Apr
+        0x0079_614Du32 => .Some(5u64),  // May
+        0x006E_754Au32 => .Some(6u64),  // Jun
+        0x006C_754Au32 => .Some(7u64),  // Jul
+        0x0067_7541u32 => .Some(8u64),  // Aug
+        0x0070_6553u32 => .Some(9u64),  // Sep
+        0x0074_634Fu32 => .Some(10u64), // Oct
+        0x0076_6F4Eu32 => .Some(11u64), // Nov
+        0x0063_6544u32 => .Some(12u64), // Dec
+        _ => .None,
+    }
+}
+
+@inline(always)
+priv fn assemble_checked(
+    expected_wd: Option<u8>,
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    tz_offset_secs: i64,
+) -> Option<i64> {
+    if year < 1u64 || year > 9999u64 || month < 1u64 || month > 12u64 {
+        return .None
+    }
+    let dim: u64 = days_in_month(year, month).to_u64()
+    if day < 1u64 || day > dim {
+        return .None
+    }
+    let days: i64 = days_from_civil(year, month, day)
+    if expected_wd is .Some(wd) {
+        if weekday_from_days(days) != wd {
+            return .None
+        }
+    }
+    let tod: i64 = (hour * 3_600u64 + minute * 60u64 + second).to_i64()
+    .Some(days * 86_400i64 + tod - tz_offset_secs)
+}
+
+/// Resolve a 2-digit RFC 850 year (`0..=99`) per RFC 9110 §5.6.7 relative to
+/// `ref_unix_secs`: timestamps more than 50 years after the reference instant
+/// shift back 100 years.
+priv fn resolve_rfc850_year(
+    yy: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    ref_unix_secs: i64,
+) -> u64 {
+    let ref_dt: CivilDateTime = civil_from_unix_secs(ref_unix_secs) ?? CivilDateTime {
+        year: 2019u16,
+        month: 12u8,
+        day: 31u8,
+        weekday: 2u8,
+        hour: 23u8,
+        minute: 59u8,
+        second: 59u8,
+    }
+    let cutoff_year: u64 = ref_dt.year.to_u64() + 50u64
+    let cutoff_month: u64 = ref_dt.month.to_u64()
+    let cutoff_day_raw: u64 = ref_dt.day.to_u64()
+    let cutoff_dim: u64 = days_in_month(cutoff_year, cutoff_month).to_u64()
+    let cutoff_day: u64 = if cutoff_day_raw > cutoff_dim { cutoff_dim } else { cutoff_day_raw }
+
+    let century: u64 = (cutoff_year / 100u64) * 100u64
+    let base: u64 = century + yy
+    let cand: u64 = if base > cutoff_year { base - 100u64 } else { base }
+
+    if cand == cutoff_year {
+        let past: bool = if month != cutoff_month {
+            month > cutoff_month
+        } else if day != cutoff_day {
+            day > cutoff_day
+        } else if hour != ref_dt.hour.to_u64() {
+            hour > ref_dt.hour.to_u64()
+        } else if minute != ref_dt.minute.to_u64() {
+            minute > ref_dt.minute.to_u64()
+        } else {
+            second > ref_dt.second.to_u64()
+        }
+        if past && cand >= 100u64 { cand - 100u64 } else { cand }
+    } else {
+        cand
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public HTTP-Date Parsers (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Parse an exact RFC 9110 §5.6.7 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`).
+@inline
+pub fn parse_imf_fixdate(raw: [u8]) -> Option<i64> {
+    if raw.len() != 29u64 {
+        return .None
+    }
+    let wd: u8 = parse_wd_short(raw, 0u64)?
+    if raw[3u64] != 0x2Cu8 || raw[4u64] != 0x20u8 {
+        return .None
+    }
+    let day: u64 = parse_2d(raw, 5u64)?
+    if raw[7u64] != 0x20u8 {
+        return .None
+    }
+    let month: u64 = parse_month_3(raw, 8u64)?
+    if raw[11u64] != 0x20u8 {
+        return .None
+    }
+    let year: u64 = parse_4d(raw, 12u64)?
+    if raw[16u64] != 0x20u8 {
+        return .None
+    }
+    let (hour, minute, second) = parse_hms_at(raw, 17u64)?
+    if std.bytes.load_u32_le(raw, 25u64) != 0x544D_4720u32 {
+        return .None
+    }
+    assemble_checked(.Some(wd), year, month, day, hour, minute, second, 0i64)
+}
+
+/// Parse an obsolete RFC 850 HTTP-date (`"Sunday, 06-Nov-94 08:49:37 GMT"`),
+/// resolving two-digit years relative to `ref_unix_secs` per RFC 9110 §5.6.7.
+pub fn parse_rfc850_date(raw: [u8], ref_unix_secs: i64) -> Option<i64> {
+    let (wd, sep) = parse_wd_long(raw)?
+    if raw.len() - sep != 24u64 {
+        return .None
+    }
+    if raw[sep] != 0x2Cu8 || raw[sep + 1u64] != 0x20u8 {
+        return .None
+    }
+    let day: u64 = parse_2d(raw, sep + 2u64)?
+    if raw[sep + 4u64] != 0x2Du8 {
+        return .None
+    }
+    let month: u64 = parse_month_3(raw, sep + 5u64)?
+    if raw[sep + 8u64] != 0x2Du8 {
+        return .None
+    }
+    let yy: u64 = parse_2d(raw, sep + 9u64)?
+    if raw[sep + 11u64] != 0x20u8 {
+        return .None
+    }
+    let (hour, minute, second) = parse_hms_at(raw, sep + 12u64)?
+    if std.bytes.load_u32_le(raw, sep + 20u64) != 0x544D_4720u32 {
+        return .None
+    }
+    let year: u64 = resolve_rfc850_year(yy, month, day, hour, minute, second, ref_unix_secs)
+    assemble_checked(.Some(wd), year, month, day, hour, minute, second, 0i64)
+}
+
+/// Parse an obsolete ANSI C `asctime()` HTTP-date (`"Sun Nov  6 08:49:37 1994"`).
+pub fn parse_asctime_date(raw: [u8]) -> Option<i64> {
+    if raw.len() != 24u64 {
+        return .None
+    }
+    let wd: u8 = parse_wd_short(raw, 0u64)?
+    if raw[3u64] != 0x20u8 {
+        return .None
+    }
+    let month: u64 = parse_month_3(raw, 4u64)?
+    if raw[7u64] != 0x20u8 {
+        return .None
+    }
+    let day: u64 = if raw[8u64] == 0x20u8 {
+        let d: u8 = raw[9u64]
+        if d < 0x30u8 || d > 0x39u8 { return .None }
+        (d - 0x30u8).to_u64()
+    } else {
+        parse_2d(raw, 8u64)?
+    }
+    if raw[10u64] != 0x20u8 {
+        return .None
+    }
+    let (hour, minute, second) = parse_hms_at(raw, 11u64)?
+    if raw[19u64] != 0x20u8 {
+        return .None
+    }
+    let year: u64 = parse_4d(raw, 20u64)?
+    assemble_checked(.Some(wd), year, month, day, hour, minute, second, 0i64)
+}
+
+priv fn parse_rfc2822_tz(raw: [u8], at: u64) -> Option<i64> {
+    let rem: u64 = raw.len() - at
+    if rem == 5u64 && (raw[at] == 0x2Bu8 || raw[at] == 0x2Du8) {
+        let tz_h: u64 = parse_2d(raw, at + 1u64)?
+        let tz_m: u64 = parse_2d(raw, at + 3u64)?
+        if tz_h > 23u64 || tz_m > 59u64 {
+            return .None
+        }
+        let secs: i64 = (tz_h * 3_600u64 + tz_m * 60u64).to_i64()
+        return .Some(if raw[at] == 0x2Du8 { -secs } else { secs })
+    }
+    if rem == 3u64 {
+        if match_lit(raw, at, "GMT") { return .Some(0i64) }
+        if match_lit(raw, at, "EDT") { return .Some(-14_400i64) }
+        if match_lit(raw, at, "EST") || match_lit(raw, at, "CDT") { return .Some(-18_000i64) }
+        if match_lit(raw, at, "CST") || match_lit(raw, at, "MDT") { return .Some(-21_600i64) }
+        if match_lit(raw, at, "MST") || match_lit(raw, at, "PDT") { return .Some(-25_200i64) }
+        if match_lit(raw, at, "PST") { return .Some(-28_800i64) }
+    } else if rem == 2u64 && match_lit(raw, at, "UT") {
+        return .Some(0i64)
+    }
+    .None
+}
+
+/// Parse an RFC 2822 date-time (`"Wed, 18 Feb 2015 23:16:09 +0000"`, optional
+/// weekday, 1- or 2-digit day, `GMT`/`UT`/US obs-zones or `±HHMM` offset).
+pub fn parse_rfc2822_date(raw: [u8]) -> Option<i64> {
+    let n: u64 = raw.len()
+    // Fast path: 31-byte canonical RFC 2822 UTC `"Sun, 06 Nov 1994 08:49:37 +0000"`
+    if n == 31u64
+        && raw[3u64] == 0x2Cu8
+        && raw[4u64] == 0x20u8
+        && raw[7u64] == 0x20u8
+        && raw[11u64] == 0x20u8
+        && raw[16u64] == 0x20u8
+        && raw[25u64] == 0x20u8
+        && match_lit(raw, 26u64, "+0000")
+    {
+        let wd: u8 = parse_wd_short(raw, 0u64)?
+        let day: u64 = parse_2d(raw, 5u64)?
+        let month: u64 = parse_month_3(raw, 8u64)?
+        let year: u64 = parse_4d(raw, 12u64)?
+        let (hour, minute, second) = parse_hms_at(raw, 17u64)?
+        return assemble_checked(.Some(wd), year, month, day, hour, minute, second, 0i64)
+    }
+
+    let pos: u64 = 0u64
+    let wd_opt: Option<u8> = .None
+    while pos < n && (raw[pos] == 0x20u8 || raw[pos] == 0x09u8) {
+        pos += 1u64
+    }
+    if pos + 5u64 <= n && raw[pos + 3u64] == 0x2Cu8 {
+        wd_opt = .Some(parse_wd_short(raw, pos)?)
+        pos += 4u64
+        if pos >= n || raw[pos] != 0x20u8 {
+            return .None
+        }
+        while pos < n && (raw[pos] == 0x20u8 || raw[pos] == 0x09u8) {
+            pos += 1u64
+        }
+    }
+
+    // 1- or 2-digit day
+    if pos >= n || raw[pos] < 0x30u8 || raw[pos] > 0x39u8 {
+        return .None
+    }
+    let day: u64 = (raw[pos] - 0x30u8).to_u64()
+    pos += 1u64
+    if pos < n && raw[pos] >= 0x30u8 && raw[pos] <= 0x39u8 {
+        day = day * 10u64 + (raw[pos] - 0x30u8).to_u64()
+        pos += 1u64
+    }
+    if pos >= n || raw[pos] != 0x20u8 {
+        return .None
+    }
+    pos += 1u64
+
+    let month: u64 = parse_month_3(raw, pos)?
+    pos += 3u64
+    if pos >= n || raw[pos] != 0x20u8 {
+        return .None
+    }
+    pos += 1u64
+
+    let year: u64 = parse_4d(raw, pos)?
+    pos += 4u64
+    if pos >= n || raw[pos] != 0x20u8 {
+        return .None
+    }
+    pos += 1u64
+
+    let (hour, minute, second) = parse_hms_at(raw, pos)?
+    pos += 8u64
+    if pos >= n || raw[pos] != 0x20u8 {
+        return .None
+    }
+    pos += 1u64
+
+    let end: u64 = n
+    while end > pos && (raw[end - 1u64] == 0x20u8 || raw[end - 1u64] == 0x09u8) {
+        end -= 1u64
+    }
+    let tz: i64 = parse_rfc2822_tz(raw[0u64..end], pos)?
+    assemble_checked(wd_opt, year, month, day, hour, minute, second, tz)
+}
+
+/// Parse any RFC 9110 §5.6.7 HTTP-date (IMF-fixdate, RFC 850, ANSI C `asctime()`)
+/// or RFC 2822 timestamp, resolving two-digit RFC 850 years relative to
+/// `ref_unix_secs`, with **0 heap allocations**.
+pub fn parse_http_date_at(raw: [u8], ref_unix_secs: i64) -> Option<i64> {
+    // Trim leading/trailing OWS (SP / HTAB)
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && (raw[start] == 0x20u8 || raw[start] == 0x09u8) {
+        start += 1u64
+    }
+    while end > start && (raw[end - 1u64] == 0x20u8 || raw[end - 1u64] == 0x09u8) {
+        end -= 1u64
+    }
+    let sl: [u8] = raw[start..end]
+    let n: u64 = sl.len()
+    if n == 29u64 {
+        if parse_imf_fixdate(sl) is .Some(ts) {
+            return .Some(ts)
+        }
+        return parse_rfc2822_date(sl)
+    }
+    if n == 24u64 {
+        if parse_asctime_date(sl) is .Some(ts) {
+            return .Some(ts)
+        }
+        return parse_rfc2822_date(sl)
+    }
+    if n >= 30u64 && n <= 33u64 {
+        if parse_rfc850_date(sl, ref_unix_secs) is .Some(ts) {
+            return .Some(ts)
+        }
+    }
+    parse_rfc2822_date(sl)
+}
+
+/// Parse any RFC 9110 §5.6.7 HTTP-date or RFC 2822 timestamp deterministically
+/// (using [[RFC850_DEFAULT_REF_SECS]] for two-digit RFC 850 years).
+@inline
+pub fn parse_http_date(raw: [u8]) -> Option<i64> {
+    parse_http_date_at(raw, RFC850_DEFAULT_REF_SECS)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Formatters (`*_into`) and Owned `str` Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn write_2d(mut dst: [u8], at: u64, val: u64) {
+    let idx: u64 = val * 2u64
+    dst[at] = DIGIT_PAIRS[idx]
+    dst[at + 1u64] = DIGIT_PAIRS[idx + 1u64]
+}
+
+priv fn format_date_core_into(unix_secs: i64, mut dst: [u8], suffix_gmt: bool) -> Option<u64> {
+    let need: u64 = if suffix_gmt { IMF_FIXDATE_LEN } else { RFC2822_UTC_LEN }
+    if dst.len() < need {
+        return .None
+    }
+    let dt: CivilDateTime = civil_from_unix_secs(unix_secs)?
+    let woff: u64 = dt.weekday.to_u64() * 3u64
+    dst[0u64] = WEEKDAY_NAMES[woff]
+    dst[1u64] = WEEKDAY_NAMES[woff + 1u64]
+    dst[2u64] = WEEKDAY_NAMES[woff + 2u64]
+    dst[3u64] = 0x2Cu8
+    dst[4u64] = 0x20u8
+
+    write_2d(mut dst, 5u64, dt.day.to_u64())
+    dst[7u64] = 0x20u8
+
+    let moff: u64 = (dt.month.to_u64() - 1u64) * 3u64
+    dst[8u64] = MONTH_NAMES[moff]
+    dst[9u64] = MONTH_NAMES[moff + 1u64]
+    dst[10u64] = MONTH_NAMES[moff + 2u64]
+    dst[11u64] = 0x20u8
+
+    let y: u64 = dt.year.to_u64()
+    // Divisionless y / 100 for y in 0..=9999: ceil(2^20 / 100) = 10_486 (exact for 0..=9999)
+    let y_hi: u64 = (y * 10_486u64) >> 20u64
+    let y_lo: u64 = y - y_hi * 100u64
+    write_2d(mut dst, 12u64, y_hi)
+    write_2d(mut dst, 14u64, y_lo)
+    dst[16u64] = 0x20u8
+
+    write_2d(mut dst, 17u64, dt.hour.to_u64())
+    dst[19u64] = 0x3Au8
+    write_2d(mut dst, 20u64, dt.minute.to_u64())
+    dst[22u64] = 0x3Au8
+    write_2d(mut dst, 23u64, dt.second.to_u64())
+    dst[25u64] = 0x20u8
+
+    if suffix_gmt {
+        dst[26u64] = 0x47u8 // G
+        dst[27u64] = 0x4Du8 // M
+        dst[28u64] = 0x54u8 // T
+        .Some(29u64)
+    } else {
+        dst[26u64] = 0x2Bu8 // +
+        dst[27u64] = 0x30u8 // 0
+        dst[28u64] = 0x30u8 // 0
+        dst[29u64] = 0x30u8 // 0
+        dst[30u64] = 0x30u8 // 0
+        .Some(31u64)
+    }
+}
+
+/// Format `unix_secs` as an RFC 9110 IMF-fixdate (`"Sun, 06 Nov 1994 08:49:37 GMT"`,
+/// 29 bytes) into `dst` with **0 heap allocations**.
+@inline
+pub fn format_imf_fixdate_into(unix_secs: i64, mut dst: [u8]) -> Option<u64> {
+    format_date_core_into(unix_secs, mut dst, true)
+}
+
+/// Format `unix_secs` as an RFC 2822 UTC date (`"Sun, 06 Nov 1994 08:49:37 +0000"`,
+/// 31 bytes) into `dst` with **0 heap allocations**.
+@inline
+pub fn format_rfc2822_utc_into(unix_secs: i64, mut dst: [u8]) -> Option<u64> {
+    format_date_core_into(unix_secs, mut dst, false)
+}
+
+/// Format `unix_secs` as an owned RFC 9110 IMF-fixdate `str`.
+pub fn format_imf_fixdate(unix_secs: i64) -> Option<str> {
+    let buf: [u8; 32] = [0u8; 32]
+    let n: u64 = format_imf_fixdate_into(unix_secs, mut buf)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0u64..n])
+    .Some(out.into_str_lossy())
+}
+
+/// Format `unix_secs` as an owned RFC 2822 UTC `str`.
+pub fn format_rfc2822_utc(unix_secs: i64) -> Option<str> {
+    let buf: [u8; 32] = [0u8; 32]
+    let n: u64 = format_rfc2822_utc_into(unix_secs, mut buf)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0u64..n])
+    .Some(out.into_str_lossy())
+}

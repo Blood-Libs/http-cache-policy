@@ -1,0 +1,325 @@
+/// Zero-allocation RFC 9110 §8.8.3 `ETag` parsing & weak/strong comparison,
+/// RFC 9111 status-code cacheability tables, hop-by-hop & `Connection` header
+/// predicates, `Pragma`, `Vary`, and `Warning` helpers.
+namespace http_cache_policy
+
+/// Parsed RFC 9110 §8.8.3 entity-tag pointing into the caller's byte slice.
+@derive(Copy, Eq, Show)
+pub struct EntityTag {
+    /// `true` when prefixed with case-sensitive `W/`.
+    pub weak: bool
+    /// Start offset of the opaque-tag (exclusive of opening `"`).
+    pub opaque_start: u64
+    /// End offset of the opaque-tag (exclusive of closing `"`).
+    pub opaque_end: u64
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII & Header Name Comparison Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+@inline(always)
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+/// Trim leading and trailing ASCII whitespace (`SP`, `HTAB`, `LF`, `CR`),
+/// returning `(start, end)` offsets within `raw`.
+@inline(always)
+pub fn trim_ascii_bounds(raw: [u8]) -> (u64, u64) {
+    let s: u64 = 0u64
+    let e: u64 = raw.len()
+    while s < e && is_ws_byte(raw[s]) {
+        s += 1u64
+    }
+    while e > s && is_ws_byte(raw[e - 1u64]) {
+        e -= 1u64
+    }
+    (s, e)
+}
+
+/// Case-insensitive ASCII header name equality with **0 heap allocations**.
+@inline
+pub fn header_name_eq_ci(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Fast ASCII case-insensitive equality against an already-lowercase literal.
+@inline
+pub fn header_eq_lower(name: [u8], lower_lit: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n != lower_lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if to_lower_ascii(name[i]) != lower_lit[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9110 §8.8.3 ETag Parser & Weak/Strong/Revalidation Comparison
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_etagc(b: u8) -> bool {
+    b == 0x21u8 || (b >= 0x23u8 && b <= 0x7Eu8) || b >= 0x80u8
+}
+
+/// Parse an RFC 9110 §8.8.3 entity-tag (`"abc"` or `W/"abc"`), trimming
+/// surrounding OWS, with **0 heap allocations**.
+pub fn parse_etag(raw: [u8]) -> Option<EntityTag> {
+    let (s, e) = trim_ascii_bounds(raw)
+    if e - s < 2u64 {
+        return .None
+    }
+    let weak: bool = false
+    let pos: u64 = s
+    if e - pos >= 4u64 && raw[pos] == 0x57u8 && raw[pos + 1u64] == 0x2Fu8 {
+        weak = true
+        pos += 2u64
+    }
+    if pos + 2u64 > e || raw[pos] != 0x22u8 || raw[e - 1u64] != 0x22u8 {
+        return .None
+    }
+    let opaque_start: u64 = pos + 1u64
+    let opaque_end: u64 = e - 1u64
+    let i: u64 = opaque_start
+    while i < opaque_end {
+        if !is_etagc(raw[i]) {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(EntityTag {
+        weak: weak,
+        opaque_start: opaque_start,
+        opaque_end: opaque_end,
+    })
+}
+
+/// Return `true` when `raw` (after trimming leading whitespace) starts with
+/// the weak entity-tag indicator `"W/"`.
+@inline(always)
+pub fn is_weak_etag(raw: [u8]) -> bool {
+    let s: u64 = 0u64
+    let n: u64 = raw.len()
+    while s < n && is_ws_byte(raw[s]) {
+        s += 1u64
+    }
+    s + 2u64 <= n && raw[s] == 0x57u8 && raw[s + 1u64] == 0x2Fu8
+}
+
+/// RFC 9110 §8.8.3.2 strong comparison: both `a` and `b` must be valid strong
+/// entity-tags with byte-identical opaque-tags.
+pub fn etag_strong_match(a: [u8], b: [u8]) -> bool {
+    let .Some(ea) = parse_etag(a) else { return false }
+    let .Some(eb) = parse_etag(b) else { return false }
+    if ea.weak || eb.weak {
+        return false
+    }
+    std.bytes.eq(a[ea.opaque_start..ea.opaque_end], b[eb.opaque_start..eb.opaque_end])
+}
+
+/// RFC 9110 §8.8.3.2 weak comparison: both `a` and `b` must be valid entity-tags
+/// with byte-identical opaque-tags, regardless of `W/` weakness.
+pub fn etag_weak_match(a: [u8], b: [u8]) -> bool {
+    let .Some(ea) = parse_etag(a) else { return false }
+    let .Some(eb) = parse_etag(b) else { return false }
+    std.bytes.eq(a[ea.opaque_start..ea.opaque_end], b[eb.opaque_start..eb.opaque_end])
+}
+
+/// Strip all leading `"W/"` prefixes from a trimmed ETag slice (exact parity
+/// with Rust `str::trim_start_matches("W/")` in `http-cache-semantics 3.0.0`).
+@inline
+pub fn strip_weak_prefix(trimmed: [u8]) -> [u8] {
+    let s: u64 = 0u64
+    let n: u64 = trimmed.len()
+    while s + 2u64 <= n && trimmed[s] == 0x57u8 && trimmed[s + 1u64] == 0x2Fu8 {
+        s += 2u64
+    }
+    trimmed[s..n]
+}
+
+/// Compare stored (`old_etag`) and 304 response (`new_etag`) `ETag` headers
+/// per RFC 9111 §4.3.4 / `http-cache-semantics 3.0.0` revalidation rules.
+pub fn etag_matches_revalidation(old_etag: Option<[u8]>, new_etag: Option<[u8]>) -> bool {
+    let .Some(ne_raw) = new_etag else { return false }
+    let (ns, ne) = trim_ascii_bounds(ne_raw)
+    let nt: [u8] = ne_raw[ns..ne]
+    let .Some(oe_raw) = old_etag else { return false }
+    let (os, oe) = trim_ascii_bounds(oe_raw)
+    let ot: [u8] = oe_raw[os..oe]
+    if nt.len() >= 2u64 && nt[0u64] == 0x57u8 && nt[1u64] == 0x2Fu8 {
+        std.bytes.eq(strip_weak_prefix(ot), strip_weak_prefix(nt))
+    } else {
+        std.bytes.eq(strip_weak_prefix(ot), nt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9111 Status Codes, Hop-by-Hop Headers, Connection, Pragma, Vary, Warning
+// ---------------------------------------------------------------------------
+
+/// Return `true` when `status` is understood by the cache engine (RFC 9111 /
+/// `http-cache-semantics 3.0.0`; excludes `206 Partial Content`).
+@inline(always)
+pub fn is_status_understood(status: u16) -> bool {
+    match status {
+        200u16 | 203u16 | 204u16 | 300u16 | 301u16 | 302u16 | 303u16
+        | 307u16 | 308u16 | 404u16 | 405u16 | 410u16 | 414u16 | 501u16 => true,
+        _ => false,
+    }
+}
+
+/// Return `true` when `status` is heuristically cacheable by default per
+/// RFC 9110 §15.1 / RFC 7231 §6.1.
+@inline(always)
+pub fn is_status_cacheable_by_default(status: u16) -> bool {
+    match status {
+        200u16 | 203u16 | 204u16 | 206u16 | 300u16 | 301u16 | 308u16
+        | 404u16 | 405u16 | 410u16 | 414u16 | 501u16 => true,
+        _ => false,
+    }
+}
+
+/// Return `true` when `name` is one of the 9 hop-by-hop headers stripped when
+/// forwarding cached responses or revalidation requests (including `date`,
+/// which is regenerated fresh on cached responses).
+@inline
+pub fn is_hop_by_hop_header(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n == 2u64 {
+        header_eq_lower(name, "te")
+    } else if n == 4u64 {
+        header_eq_lower(name, "date")
+    } else if n == 7u64 {
+        header_eq_lower(name, "trailer") || header_eq_lower(name, "upgrade")
+    } else if n == 10u64 {
+        header_eq_lower(name, "connection") || header_eq_lower(name, "keep-alive")
+    } else if n == 17u64 {
+        header_eq_lower(name, "transfer-encoding")
+    } else if n == 18u64 {
+        header_eq_lower(name, "proxy-authenticate")
+    } else if n == 19u64 {
+        header_eq_lower(name, "proxy-authorization")
+    } else {
+        false
+    }
+}
+
+/// Return `true` when `name` must NOT be overwritten by a `304 Not Modified`
+/// response because the cached representation body is reused.
+@inline
+pub fn is_excluded_from_revalidation_update(name: [u8]) -> bool {
+    let n: u64 = name.len()
+    if n == 13u64 {
+        header_eq_lower(name, "content-range")
+    } else if n == 14u64 {
+        header_eq_lower(name, "content-length")
+    } else if n == 16u64 {
+        header_eq_lower(name, "content-encoding")
+    } else if n == 17u64 {
+        header_eq_lower(name, "transfer-encoding")
+    } else {
+        false
+    }
+}
+
+/// Return `true` when `val` contains `"no-cache"` (ASCII case-insensitive),
+/// used for RFC 9111 §5.4 `Pragma` handling with **0 heap allocations**.
+pub fn pragma_has_no_cache(val: [u8]) -> bool {
+    let n: u64 = val.len()
+    if n < 8u64 {
+        return false
+    }
+    let limit: u64 = n - 8u64
+    let i: u64 = 0u64
+    while i <= limit {
+        if to_lower_ascii(val[i]) == 0x6Eu8 && header_eq_lower(val[i..i + 8u64], "no-cache") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Return `true` when comma-separated header list `list` contains `target`
+/// (case-insensitive, trimmed around commas) with **0 heap allocations**.
+pub fn contains_comma_token_ci(list: [u8], target: [u8]) -> bool {
+    let n: u64 = list.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && list[pos] != 0x2Cu8 {
+            pos += 1u64
+        }
+        let (ts, te) = trim_ascii_bounds(list[start..pos])
+        if te > ts && header_name_eq_ci(list[start + ts..start + te], target) {
+            return true
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    false
+}
+
+/// Return `true` when a `Vary` header value equals `"*"` (after trimming OWS).
+@inline
+pub fn vary_is_star(val: [u8]) -> bool {
+    let (s, e) = trim_ascii_bounds(val)
+    e - s == 1u64 && val[s] == 0x2Au8
+}
+
+/// Return `true` when a comma-separated `Vary` header value contains `"*"`.
+pub fn vary_contains_star(val: [u8]) -> bool {
+    let n: u64 = val.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start: u64 = pos
+        while pos < n && val[pos] != 0x2Cu8 {
+            pos += 1u64
+        }
+        let (ts, te) = trim_ascii_bounds(val[start..pos])
+        if te - ts == 1u64 && val[start + ts] == 0x2Au8 {
+            return true
+        }
+        if pos < n {
+            pos += 1u64
+        }
+    }
+    false
+}
+
+/// Return `true` when a `Warning` entry starts with `'1'` (1xx warn-code,
+/// matching RFC 7234 §4.3.4 / `http-cache-semantics 3.0.0` filtering).
+@inline(always)
+pub fn warning_starts_with_1(entry: [u8]) -> bool {
+    let s: u64 = 0u64
+    let n: u64 = entry.len()
+    while s < n && is_ws_byte(entry[s]) {
+        s += 1u64
+    }
+    s < n && entry[s] == 0x31u8
+}

@@ -1,0 +1,889 @@
+/// Zero-allocation RFC 9111 §5.2 `Cache-Control` parser, streaming iterator,
+/// bitflag directive model, builder, quoted-string unescaper, and canonical
+/// formatter.
+///
+/// Handles request and response directives (`max-age`, `s-maxage`, `no-cache`,
+/// `no-store`, `must-revalidate`, `proxy-revalidate`, `public`, `private`,
+/// `no-transform`, `immutable`, `stale-while-revalidate`, `stale-if-error`,
+/// `max-stale`, `min-fresh`, `only-if-cached`, `must-understand`, legacy
+/// `pre-check` / `post-check`), RFC 9110 §5.6.4 quoted-strings with `\"` / `\\`
+/// escapes, conflicting duplicate detection (automatically raising
+/// `must-revalidate` per RFC 9111 §5.2 / `http-cache-semantics 3.0.0`), and
+/// arbitrary extension directives.
+namespace http_cache_policy
+
+// ---------------------------------------------------------------------------
+// Bitflag Constants for Standard & Legacy `Cache-Control` Directives
+// ---------------------------------------------------------------------------
+
+pub const CC_NO_CACHE: u32 = 1u32 << 0u32
+pub const CC_NO_STORE: u32 = 1u32 << 1u32
+pub const CC_MUST_REVALIDATE: u32 = 1u32 << 2u32
+pub const CC_PROXY_REVALIDATE: u32 = 1u32 << 3u32
+pub const CC_PUBLIC: u32 = 1u32 << 4u32
+pub const CC_PRIVATE: u32 = 1u32 << 5u32
+pub const CC_NO_TRANSFORM: u32 = 1u32 << 6u32
+pub const CC_IMMUTABLE: u32 = 1u32 << 7u32
+pub const CC_ONLY_IF_CACHED: u32 = 1u32 << 8u32
+pub const CC_MUST_UNDERSTAND: u32 = 1u32 << 9u32
+pub const CC_PRE_CHECK: u32 = 1u32 << 10u32
+pub const CC_POST_CHECK: u32 = 1u32 << 11u32
+pub const CC_INVALID_DUPLICATE: u32 = 1u32 << 12u32
+
+priv const U64_MAX_DIV_10: u64 = 1_844_674_407_370_955_161u64
+priv const FNV_OFFSET_64: u64 = 0xcbf2_9ce4_8422_2325u64
+priv const FNV_PRIME_64: u64 = 0x0100_0000_01b3u64
+
+// ---------------------------------------------------------------------------
+// Core `@derive(Copy)` Directive Types
+// ---------------------------------------------------------------------------
+
+/// Four-state representation of an RFC 9111 delta-seconds directive
+/// (`max-age`, `s-maxage`, `max-stale`, `min-fresh`, `stale-while-revalidate`,
+/// `stale-if-error`), preserving the exact semantic distinction between:
+/// - `.Absent` (directive not present),
+/// - `.NoValue` (bare directive without `=`, e.g. `max-stale`),
+/// - `.Invalid` (non-numeric, negative, empty, or `u64`-overflowing argument),
+/// - `.Seconds(u64)` (valid non-negative integer delta-seconds).
+@derive(Copy, Eq, Show)
+pub enum DeltaDirective {
+    Absent
+    NoValue
+    Invalid
+    Seconds(u64)
+}
+
+/// Return `true` when the directive appeared in the header (even without a value
+/// or with an invalid value).
+@inline(always)
+pub fn DeltaDirective.is_present(d: DeltaDirective) -> bool {
+    !(d is .Absent)
+}
+
+/// Return `.Some(secs)` when the directive holds a valid `u64` delta-seconds value.
+@inline(always)
+pub fn DeltaDirective.seconds(d: DeltaDirective) -> Option<u64> {
+    match d {
+        .Seconds(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Byte span of a single parsed directive within a raw `Cache-Control` header value.
+@derive(Copy, Eq, Show)
+pub struct DirectiveSpan {
+    pub name_start: u64
+    pub name_end: u64
+    pub has_value: bool
+    pub val_start: u64
+    pub val_end: u64
+    pub quoted: bool
+}
+
+/// Streaming zero-allocation iterator over directives in a `Cache-Control`
+/// header value, handling RFC 9110 §5.6.4 quoted-strings (`"..."` with `\`
+/// escapes) without splitting on commas inside quotes.
+@derive(Copy, Eq, Show)
+pub struct CacheControlIter {
+    pub pos: u64
+}
+
+/// Create a new streaming iterator positioned at byte `0`.
+@inline(always)
+pub fn CacheControlIter.new() -> CacheControlIter {
+    CacheControlIter { pos: 0u64 }
+}
+
+/// Owned `(name, Option<value>)` representation for arbitrary/extension
+/// `Cache-Control` directives (names lowercased, quoted values unescaped).
+@derive(Eq, Show)
+pub struct CacheDirective {
+    pub name: str
+    pub value: Option<str>
+}
+
+/// Zero-allocation parsed representation of all RFC 9111 + legacy
+/// `Cache-Control` directives.
+@derive(Eq, Show)
+pub struct CacheControl {
+    pub flags: u32
+    pub max_age: DeltaDirective
+    pub s_maxage: DeltaDirective
+    pub max_stale: DeltaDirective
+    pub min_fresh: DeltaDirective
+    pub stale_while_revalidate: DeltaDirective
+    pub stale_if_error: DeltaDirective
+}
+
+/// Empty `CacheControl` with no directives set.
+@inline(always)
+pub fn CacheControl.empty() -> CacheControl {
+    CacheControl {
+        flags: 0u32,
+        max_age: .Absent,
+        s_maxage: .Absent,
+        max_stale: .Absent,
+        min_fresh: .Absent,
+        stale_while_revalidate: .Absent,
+        stale_if_error: .Absent,
+    }
+}
+
+@inline(always)
+pub fn CacheControl.no_cache(cc: CacheControl) -> bool { (cc.flags & CC_NO_CACHE) != 0u32 }
+@inline(always)
+pub fn CacheControl.no_store(cc: CacheControl) -> bool { (cc.flags & CC_NO_STORE) != 0u32 }
+@inline(always)
+pub fn CacheControl.must_revalidate(cc: CacheControl) -> bool { (cc.flags & CC_MUST_REVALIDATE) != 0u32 }
+@inline(always)
+pub fn CacheControl.proxy_revalidate(cc: CacheControl) -> bool { (cc.flags & CC_PROXY_REVALIDATE) != 0u32 }
+@inline(always)
+pub fn CacheControl.public(cc: CacheControl) -> bool { (cc.flags & CC_PUBLIC) != 0u32 }
+@inline(always)
+pub fn CacheControl.private(cc: CacheControl) -> bool { (cc.flags & CC_PRIVATE) != 0u32 }
+@inline(always)
+pub fn CacheControl.no_transform(cc: CacheControl) -> bool { (cc.flags & CC_NO_TRANSFORM) != 0u32 }
+@inline(always)
+pub fn CacheControl.immutable(cc: CacheControl) -> bool { (cc.flags & CC_IMMUTABLE) != 0u32 }
+@inline(always)
+pub fn CacheControl.only_if_cached(cc: CacheControl) -> bool { (cc.flags & CC_ONLY_IF_CACHED) != 0u32 }
+@inline(always)
+pub fn CacheControl.must_understand(cc: CacheControl) -> bool { (cc.flags & CC_MUST_UNDERSTAND) != 0u32 }
+@inline(always)
+pub fn CacheControl.pre_check(cc: CacheControl) -> bool { (cc.flags & CC_PRE_CHECK) != 0u32 }
+@inline(always)
+pub fn CacheControl.post_check(cc: CacheControl) -> bool { (cc.flags & CC_POST_CHECK) != 0u32 }
+@inline(always)
+pub fn CacheControl.has_invalid_duplicate(cc: CacheControl) -> bool { (cc.flags & CC_INVALID_DUPLICATE) != 0u32 }
+
+/// Return `true` when no known directive is set.
+@inline(always)
+pub fn CacheControl.is_empty(cc: CacheControl) -> bool {
+    (cc.flags & ~CC_INVALID_DUPLICATE) == 0u32
+        && cc.max_age == .Absent
+        && cc.s_maxage == .Absent
+        && cc.max_stale == .Absent
+        && cc.min_fresh == .Absent
+        && cc.stale_while_revalidate == .Absent
+        && cc.stale_if_error == .Absent
+}
+
+@inline(always)
+priv fn cc_with_flags(cc: CacheControl, flags: u32) -> CacheControl {
+    CacheControl {
+        flags: flags,
+        max_age: cc.max_age,
+        s_maxage: cc.s_maxage,
+        max_stale: cc.max_stale,
+        min_fresh: cc.min_fresh,
+        stale_while_revalidate: cc.stale_while_revalidate,
+        stale_if_error: cc.stale_if_error,
+    }
+}
+
+// Builder helpers
+@inline(always)
+pub fn CacheControl.with_no_cache(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_NO_CACHE)
+}
+@inline(always)
+pub fn CacheControl.with_no_store(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_NO_STORE)
+}
+@inline(always)
+pub fn CacheControl.with_must_revalidate(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_MUST_REVALIDATE)
+}
+@inline(always)
+pub fn CacheControl.with_proxy_revalidate(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_PROXY_REVALIDATE)
+}
+@inline(always)
+pub fn CacheControl.with_public(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_PUBLIC)
+}
+@inline(always)
+pub fn CacheControl.with_private(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_PRIVATE)
+}
+@inline(always)
+pub fn CacheControl.with_no_transform(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_NO_TRANSFORM)
+}
+@inline(always)
+pub fn CacheControl.with_immutable(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_IMMUTABLE)
+}
+@inline(always)
+pub fn CacheControl.with_only_if_cached(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_ONLY_IF_CACHED)
+}
+@inline(always)
+pub fn CacheControl.with_must_understand(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags | CC_MUST_UNDERSTAND)
+}
+@inline(always)
+pub fn CacheControl.with_max_age(cc: CacheControl, secs: u64) -> CacheControl {
+    CacheControl {
+        flags: cc.flags,
+        max_age: .Seconds(secs),
+        s_maxage: cc.s_maxage,
+        max_stale: cc.max_stale,
+        min_fresh: cc.min_fresh,
+        stale_while_revalidate: cc.stale_while_revalidate,
+        stale_if_error: cc.stale_if_error,
+    }
+}
+@inline(always)
+pub fn CacheControl.with_s_maxage(cc: CacheControl, secs: u64) -> CacheControl {
+    CacheControl {
+        flags: cc.flags,
+        max_age: cc.max_age,
+        s_maxage: .Seconds(secs),
+        max_stale: cc.max_stale,
+        min_fresh: cc.min_fresh,
+        stale_while_revalidate: cc.stale_while_revalidate,
+        stale_if_error: cc.stale_if_error,
+    }
+}
+@inline(always)
+pub fn CacheControl.with_max_stale(cc: CacheControl, secs: Option<u64>) -> CacheControl {
+    let d: DeltaDirective = match secs {
+        .Some(s) => .Seconds(s),
+        .None => .NoValue,
+    }
+    CacheControl {
+        flags: cc.flags,
+        max_age: cc.max_age,
+        s_maxage: cc.s_maxage,
+        max_stale: d,
+        min_fresh: cc.min_fresh,
+        stale_while_revalidate: cc.stale_while_revalidate,
+        stale_if_error: cc.stale_if_error,
+    }
+}
+@inline(always)
+pub fn CacheControl.with_min_fresh(cc: CacheControl, secs: u64) -> CacheControl {
+    CacheControl {
+        flags: cc.flags,
+        max_age: cc.max_age,
+        s_maxage: cc.s_maxage,
+        max_stale: cc.max_stale,
+        min_fresh: .Seconds(secs),
+        stale_while_revalidate: cc.stale_while_revalidate,
+        stale_if_error: cc.stale_if_error,
+    }
+}
+@inline(always)
+pub fn CacheControl.with_stale_while_revalidate(cc: CacheControl, secs: u64) -> CacheControl {
+    CacheControl {
+        flags: cc.flags,
+        max_age: cc.max_age,
+        s_maxage: cc.s_maxage,
+        max_stale: cc.max_stale,
+        min_fresh: cc.min_fresh,
+        stale_while_revalidate: .Seconds(secs),
+        stale_if_error: cc.stale_if_error,
+    }
+}
+@inline(always)
+pub fn CacheControl.with_stale_if_error(cc: CacheControl, secs: u64) -> CacheControl {
+    CacheControl {
+        flags: cc.flags,
+        max_age: cc.max_age,
+        s_maxage: cc.s_maxage,
+        max_stale: cc.max_stale,
+        min_fresh: cc.min_fresh,
+        stale_while_revalidate: cc.stale_while_revalidate,
+        stale_if_error: .Seconds(secs),
+    }
+}
+
+/// Strip PHP / StackOverflow cargo-cult directives (`pre-check`, `post-check`,
+/// `no-cache`, `no-store`, `must-revalidate`) when both `pre-check` and
+/// `post-check` are present.
+@inline(always)
+pub fn CacheControl.strip_cargo_cult(cc: CacheControl) -> CacheControl {
+    let mask: u32 = CC_PRE_CHECK | CC_POST_CHECK | CC_NO_CACHE | CC_NO_STORE | CC_MUST_REVALIDATE
+    cc_with_flags(cc, cc.flags & ~mask)
+}
+
+/// Deep copy of `cc` (zero heap allocations).
+@inline(always)
+pub fn CacheControl.duplicate(cc: CacheControl) -> CacheControl {
+    cc_with_flags(cc, cc.flags)
+}
+
+// ---------------------------------------------------------------------------
+// Internal Byte & Hashing Helpers (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+@inline(always)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+@inline
+priv fn eq_lower(raw: [u8], lit_lower: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n != lit_lower.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(raw[i]) != lit_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_bytes_lower(raw: [u8]) -> u64 {
+    let h: u64 = FNV_OFFSET_64
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ ascii_lower(raw[i]).to_u64()) * FNV_PRIME_64
+        i += 1u64
+    }
+    h
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_opt_value(raw: [u8], sp: DirectiveSpan) -> u64 {
+    if !sp.has_value {
+        return 0u64
+    }
+    // Hash unescaped value bytes so `"60"` and `60` or `\"a\"` hash consistently.
+    let h: u64 = FNV_OFFSET_64 ^ 0x5555_5555_5555_5555u64
+    let i: u64 = sp.val_start
+    while i < sp.val_end {
+        let b: u8 = raw[i]
+        if sp.quoted && b == 0x5Cu8 && i + 1u64 < sp.val_end {
+            i += 1u64
+            h = (h ^ raw[i].to_u64()) * FNV_PRIME_64
+        } else {
+            h = (h ^ b.to_u64()) * FNV_PRIME_64
+        }
+        i += 1u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Strictly parse non-negative ASCII integer delta-seconds (`0..=u64::MAX`).
+pub fn parse_delta_seconds(raw: [u8]) -> Option<u64> {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && is_ascii_ws(raw[start]) {
+        start += 1u64
+    }
+    while end > start && is_ascii_ws(raw[end - 1u64]) {
+        end -= 1u64
+    }
+    if start >= end {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = raw[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > 5u64) {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+/// Unescape the interior bytes of an RFC 9110 §5.6.4 quoted-string into `dst`
+/// (`\"` -> `"`, `\\` -> `\`, `\x` -> `x`) with **0 heap allocations**.
+pub fn unescape_quoted_into(raw: [u8], mut dst: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    let cap: u64 = dst.len()
+    let out: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 0x5Cu8 && i + 1u64 < n {
+            i += 1u64
+            if out >= cap {
+                return .None
+            }
+            dst[out] = raw[i]
+            out += 1u64
+        } else {
+            if out >= cap {
+                return .None
+            }
+            dst[out] = b
+            out += 1u64
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Iterator Implementation (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Advance `it` and return the next [[DirectiveSpan]] from `raw`, or `.None`
+/// when exhausted.
+pub fn CacheControlIter.next(mut it: CacheControlIter, raw: [u8]) -> Option<DirectiveSpan> {
+    let n: u64 = raw.len()
+    loop {
+        while it.pos < n && (is_ascii_ws(raw[it.pos]) || raw[it.pos] == 0x2Cu8) {
+            it.pos += 1u64
+        }
+        if it.pos >= n {
+            return .None
+        }
+
+        let name_start: u64 = it.pos
+        while it.pos < n && raw[it.pos] != 0x2Cu8 && raw[it.pos] != 0x3Du8 {
+            it.pos += 1u64
+        }
+        let name_end: u64 = it.pos
+        while name_end > name_start && is_ascii_ws(raw[name_end - 1u64]) {
+            name_end -= 1u64
+        }
+
+        let has_value: bool = false
+        let val_start: u64 = it.pos
+        let val_end: u64 = it.pos
+        let quoted: bool = false
+
+        if it.pos < n && raw[it.pos] == 0x3Du8 {
+            has_value = true
+            it.pos += 1u64
+            while it.pos < n && is_ascii_ws(raw[it.pos]) {
+                it.pos += 1u64
+            }
+            if it.pos < n && raw[it.pos] == 0x22u8 {
+                // RFC 9110 §5.6.4 quoted-string
+                quoted = true
+                it.pos += 1u64
+                val_start = it.pos
+                while it.pos < n {
+                    let b: u8 = raw[it.pos]
+                    if b == 0x5Cu8 && it.pos + 1u64 < n {
+                        it.pos += 2u64
+                    } else if b == 0x22u8 {
+                        break
+                    } else {
+                        it.pos += 1u64
+                    }
+                }
+                val_end = it.pos
+                if it.pos < n && raw[it.pos] == 0x22u8 {
+                    it.pos += 1u64
+                }
+                // Advance to next comma delimiter
+                while it.pos < n && raw[it.pos] != 0x2Cu8 {
+                    it.pos += 1u64
+                }
+            } else {
+                val_start = it.pos
+                while it.pos < n && raw[it.pos] != 0x2Cu8 {
+                    it.pos += 1u64
+                }
+                val_end = it.pos
+                while val_end > val_start && is_ascii_ws(raw[val_end - 1u64]) {
+                    val_end -= 1u64
+                }
+            }
+        }
+
+        if it.pos < n && raw[it.pos] == 0x2Cu8 {
+            it.pos += 1u64
+        }
+
+        if name_end > name_start {
+            return .Some(DirectiveSpan {
+                name_start: name_start,
+                name_end: name_end,
+                has_value: has_value,
+                val_start: val_start,
+                val_end: val_end,
+                quoted: quoted,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful Zero-Allocation Multi-Header Parser (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation multi-header `Cache-Control` accumulator with cross-header
+/// conflicting-duplicate detection (tracking all standard directives plus up to
+/// 8 distinct extension directives on the stack).
+@derive(Eq, Show)
+pub struct CacheControlParser {
+    pub cc: CacheControl
+    priv flag_seen: u32
+    priv flag_val_hashes: [u64; 12]
+    priv delta_raw_hashes: [u64; 6]
+    priv ext_names: [u64; 8]
+    priv ext_vals: [u64; 8]
+    priv ext_len: u8
+    priv invalid: bool
+}
+
+/// Create a fresh zero-allocation [[CacheControlParser]].
+@inline
+pub fn CacheControlParser.new() -> CacheControlParser {
+    CacheControlParser {
+        cc: CacheControl.empty(),
+        flag_seen: 0u32,
+        flag_val_hashes: [0u64; 12],
+        delta_raw_hashes: [0u64; 6],
+        ext_names: [0u64; 8],
+        ext_vals: [0u64; 8],
+        ext_len: 0u8,
+        invalid: false,
+    }
+}
+
+priv fn record_flag(
+    mut p: CacheControlParser,
+    bit: u32,
+    slot: u64,
+    val_hash: u64,
+) {
+    if (p.flag_seen & bit) != 0u32 {
+        if p.flag_val_hashes[slot] != val_hash {
+            p.invalid = true
+        }
+    } else {
+        p.flag_seen = p.flag_seen | bit
+        p.flag_val_hashes[slot] = val_hash
+        p.cc.flags = p.cc.flags | bit
+    }
+}
+
+priv fn parse_delta_for_span(raw: [u8], sp: DirectiveSpan) -> DeltaDirective {
+    if !sp.has_value {
+        return .NoValue
+    }
+    match parse_delta_seconds(raw[sp.val_start..sp.val_end]) {
+        .Some(secs) => .Seconds(secs),
+        .None => .Invalid,
+    }
+}
+
+priv fn record_delta(
+    mut p: CacheControlParser,
+    cur: DeltaDirective,
+    slot: u64,
+    raw: [u8],
+    sp: DirectiveSpan,
+) -> DeltaDirective {
+    let vh: u64 = hash_opt_value(raw, sp)
+    if !(cur is .Absent) {
+        if p.delta_raw_hashes[slot] != vh {
+            p.invalid = true
+        }
+        cur
+    } else {
+        p.delta_raw_hashes[slot] = vh
+        parse_delta_for_span(raw, sp)
+    }
+}
+
+priv fn record_ext(mut p: CacheControlParser, name: [u8], val_hash: u64) {
+    let nh: u64 = hash_bytes_lower(name)
+    let len: u64 = p.ext_len.to_u64()
+    let i: u64 = 0u64
+    while i < len {
+        if p.ext_names[i] == nh {
+            if p.ext_vals[i] != val_hash {
+                p.invalid = true
+            }
+            return
+        }
+        i += 1u64
+    }
+    if len < 8u64 {
+        p.ext_names[len] = nh
+        p.ext_vals[len] = val_hash
+        p.ext_len = (len + 1u64).to_u8()
+    }
+}
+
+/// Feed one `Cache-Control` header field value into `p` with **0 heap allocations**.
+pub fn CacheControlParser.feed(mut p: CacheControlParser, raw: [u8]) {
+    let it: CacheControlIter = CacheControlIter.new()
+    loop {
+        let .Some(sp) = it.next(raw) else { break }
+        let name: [u8] = raw[sp.name_start..sp.name_end]
+        let nlen: u64 = name.len()
+        // Dispatch by directive length for fast branch prediction.
+        if nlen == 6u64 {
+            if eq_lower(name, "public") {
+                record_flag(mut p, CC_PUBLIC, 4u64, hash_opt_value(raw, sp))
+                continue
+            }
+        } else if nlen == 7u64 {
+            if eq_lower(name, "max-age") {
+                p.cc.max_age = record_delta(mut p, p.cc.max_age, 0u64, raw, sp)
+                continue
+            }
+            if eq_lower(name, "private") {
+                record_flag(mut p, CC_PRIVATE, 5u64, hash_opt_value(raw, sp))
+                continue
+            }
+        } else if nlen == 8u64 {
+            if eq_lower(name, "no-cache") {
+                record_flag(mut p, CC_NO_CACHE, 0u64, hash_opt_value(raw, sp))
+                continue
+            }
+            if eq_lower(name, "no-store") {
+                record_flag(mut p, CC_NO_STORE, 1u64, hash_opt_value(raw, sp))
+                continue
+            }
+            if eq_lower(name, "s-maxage") {
+                p.cc.s_maxage = record_delta(mut p, p.cc.s_maxage, 1u64, raw, sp)
+                continue
+            }
+        } else if nlen == 9u64 {
+            if eq_lower(name, "immutable") {
+                record_flag(mut p, CC_IMMUTABLE, 7u64, hash_opt_value(raw, sp))
+                continue
+            }
+            if eq_lower(name, "max-stale") {
+                p.cc.max_stale = record_delta(mut p, p.cc.max_stale, 2u64, raw, sp)
+                continue
+            }
+            if eq_lower(name, "min-fresh") {
+                p.cc.min_fresh = record_delta(mut p, p.cc.min_fresh, 3u64, raw, sp)
+                continue
+            }
+            if eq_lower(name, "pre-check") {
+                record_flag(mut p, CC_PRE_CHECK, 10u64, hash_opt_value(raw, sp))
+                continue
+            }
+        } else if nlen == 10u64 {
+            if eq_lower(name, "post-check") {
+                record_flag(mut p, CC_POST_CHECK, 11u64, hash_opt_value(raw, sp))
+                continue
+            }
+        } else if nlen == 12u64 {
+            if eq_lower(name, "no-transform") {
+                record_flag(mut p, CC_NO_TRANSFORM, 6u64, hash_opt_value(raw, sp))
+                continue
+            }
+        } else if nlen == 14u64 {
+            if eq_lower(name, "only-if-cached") {
+                record_flag(mut p, CC_ONLY_IF_CACHED, 8u64, hash_opt_value(raw, sp))
+                continue
+            }
+            if eq_lower(name, "stale-if-error") {
+                p.cc.stale_if_error = record_delta(mut p, p.cc.stale_if_error, 5u64, raw, sp)
+                continue
+            }
+        } else if nlen == 15u64 {
+            if eq_lower(name, "must-revalidate") {
+                record_flag(mut p, CC_MUST_REVALIDATE, 2u64, hash_opt_value(raw, sp))
+                continue
+            }
+            if eq_lower(name, "must-understand") {
+                record_flag(mut p, CC_MUST_UNDERSTAND, 9u64, hash_opt_value(raw, sp))
+                continue
+            }
+        } else if nlen == 16u64 {
+            if eq_lower(name, "proxy-revalidate") {
+                record_flag(mut p, CC_PROXY_REVALIDATE, 3u64, hash_opt_value(raw, sp))
+                continue
+            }
+        } else if nlen == 22u64 {
+            if eq_lower(name, "stale-while-revalidate") {
+                p.cc.stale_while_revalidate = record_delta(mut p, p.cc.stale_while_revalidate, 4u64, raw, sp)
+                continue
+            }
+        }
+        record_ext(mut p, name, hash_opt_value(raw, sp))
+    }
+}
+
+/// Finalize `p` into a [[CacheControl]]. When any directive appeared multiple
+/// times with conflicting values, raises both `CC_INVALID_DUPLICATE` and
+/// `CC_MUST_REVALIDATE` per RFC 9111 §5.2 / `http-cache-semantics 3.0.0`.
+@inline(always)
+pub fn CacheControlParser.finish(p: CacheControlParser) -> CacheControl {
+    if p.invalid {
+        cc_with_flags(p.cc, p.cc.flags | CC_INVALID_DUPLICATE | CC_MUST_REVALIDATE)
+    } else {
+        p.cc.duplicate()
+    }
+}
+
+/// Parse a single `Cache-Control` header value into [[CacheControl]] with
+/// **0 heap allocations**.
+@inline
+pub fn parse_cache_control(raw: [u8]) -> CacheControl {
+    let p: CacheControlParser = CacheControlParser.new()
+    p.feed(raw)
+    p.finish()
+}
+
+/// Parse a slice of `Cache-Control` header values into one combined
+/// [[CacheControl]] with **0 heap allocations**.
+pub fn parse_cache_control_list(values: [str]) -> CacheControl {
+    let p: CacheControlParser = CacheControlParser.new()
+    let i: u64 = 0u64
+    let n: u64 = values.len()
+    while i < n {
+        p.feed(values[i])
+        i += 1u64
+    }
+    p.finish()
+}
+
+/// Parse a `Cache-Control` header value into owned [[CacheDirective]] entries,
+/// preserving extension directives and unescaping RFC 9110 quoted-string values.
+pub fn parse_cache_control_owned(raw: [u8]) -> Vec<CacheDirective> {
+    let out: Vec<CacheDirective> = Vec.new()
+    let it: CacheControlIter = CacheControlIter.new()
+    loop {
+        let .Some(sp) = it.next(raw) else { break }
+        let name_len: u64 = sp.name_end - sp.name_start
+        let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name_len)
+        let i: u64 = sp.name_start
+        while i < sp.name_end {
+            nb.push_byte(ascii_lower(raw[i]))
+            i += 1u64
+        }
+        let val_opt: Option<str> = if sp.has_value {
+            let vlen: u64 = sp.val_end - sp.val_start
+            let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(vlen)
+            if sp.quoted {
+                let k: u64 = sp.val_start
+                while k < sp.val_end {
+                    let b: u8 = raw[k]
+                    if b == 0x5Cu8 && k + 1u64 < sp.val_end {
+                        k += 1u64
+                        vb.push_byte(raw[k])
+                    } else {
+                        vb.push_byte(b)
+                    }
+                    k += 1u64
+                }
+            } else {
+                vb.push_bytes(raw[sp.val_start..sp.val_end])
+            }
+            .Some(vb.into_str_lossy())
+        } else {
+            .None
+        }
+        out.push(CacheDirective {
+            name: nb.into_str_lossy(),
+            value: val_opt,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Canonical `Cache-Control` Formatter
+// ---------------------------------------------------------------------------
+
+priv fn cc_write_bytes(mut dst: [u8], pos: u64, src: [u8]) -> Option<u64> {
+    let n: u64 = src.len()
+    if pos > dst.len() || n > dst.len() - pos {
+        return .None
+    }
+    let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src)
+    .Some(pos + n)
+}
+
+priv fn cc_write_u64(mut dst: [u8], pos: u64, v: u64) -> Option<u64> {
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    if cur == 0u64 {
+        tmp[0u64] = 0x30u8
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            tmp[len] = (0x30u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            len += 1u64
+        }
+    }
+    if pos > dst.len() || len > dst.len() - pos {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < len {
+        dst[pos + i] = tmp[len - 1u64 - i]
+        i += 1u64
+    }
+    .Some(pos + len)
+}
+
+priv fn cc_emit_flag(mut dst: [u8], pos: u64, name: [u8]) -> Option<u64> {
+    let p: u64 = if pos > 0u64 { cc_write_bytes(mut dst, pos, ", ")? } else { pos }
+    cc_write_bytes(mut dst, p, name)
+}
+
+priv fn cc_emit_delta(mut dst: [u8], pos: u64, name: [u8], d: DeltaDirective) -> Option<u64> {
+    match d {
+        .Absent => .Some(pos),
+        .NoValue => cc_emit_flag(mut dst, pos, name),
+        .Invalid => .Some(pos),
+        .Seconds(s) => {
+            let p: u64 = cc_emit_flag(mut dst, pos, name)?
+            let p2: u64 = cc_write_bytes(mut dst, p, "=")?
+            cc_write_u64(mut dst, p2, s)
+        },
+    }
+}
+
+/// Format `cc` into canonical comma-separated `Cache-Control` header bytes
+/// inside `dst` with **0 heap allocations**.
+pub fn format_cache_control_into(cc: CacheControl, mut dst: [u8]) -> Option<u64> {
+    let pos: u64 = 0u64
+    if cc.public() { pos = cc_emit_flag(mut dst, pos, "public")? }
+    if cc.private() { pos = cc_emit_flag(mut dst, pos, "private")? }
+    if cc.no_cache() { pos = cc_emit_flag(mut dst, pos, "no-cache")? }
+    if cc.no_store() { pos = cc_emit_flag(mut dst, pos, "no-store")? }
+    if cc.no_transform() { pos = cc_emit_flag(mut dst, pos, "no-transform")? }
+    if cc.must_revalidate() { pos = cc_emit_flag(mut dst, pos, "must-revalidate")? }
+    if cc.proxy_revalidate() { pos = cc_emit_flag(mut dst, pos, "proxy-revalidate")? }
+    if cc.must_understand() { pos = cc_emit_flag(mut dst, pos, "must-understand")? }
+    if cc.immutable() { pos = cc_emit_flag(mut dst, pos, "immutable")? }
+    if cc.only_if_cached() { pos = cc_emit_flag(mut dst, pos, "only-if-cached")? }
+    pos = cc_emit_delta(mut dst, pos, "max-age", cc.max_age)?
+    pos = cc_emit_delta(mut dst, pos, "s-maxage", cc.s_maxage)?
+    pos = cc_emit_delta(mut dst, pos, "max-stale", cc.max_stale)?
+    pos = cc_emit_delta(mut dst, pos, "min-fresh", cc.min_fresh)?
+    pos = cc_emit_delta(mut dst, pos, "stale-while-revalidate", cc.stale_while_revalidate)?
+    pos = cc_emit_delta(mut dst, pos, "stale-if-error", cc.stale_if_error)?
+    if cc.pre_check() { pos = cc_emit_flag(mut dst, pos, "pre-check=0")? }
+    if cc.post_check() { pos = cc_emit_flag(mut dst, pos, "post-check=0")? }
+    .Some(pos)
+}
+
+/// Format `cc` into an owned canonical `Cache-Control` `str`.
+pub fn format_cache_control(cc: CacheControl) -> str {
+    let buf: [u8; 320] = [0u8; 320]
+    let n: u64 = format_cache_control_into(cc, mut buf) ?? 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0u64..n])
+    out.into_str_lossy()
+}

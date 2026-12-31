@@ -1,0 +1,407 @@
+/// Zero-dependency HTTP method, owned message/header types (`Method`, `Header`,
+/// `Headers`, `Request`, `Response`), and zero-allocation span-based view types
+/// (`ByteSpan`, `HeaderSpan`, `RequestView`, `ResponseView`, `OutHeaders`) for
+/// `http_cache_policy`.
+namespace http_cache_policy
+
+// ---------------------------------------------------------------------------
+// HTTP Request Method
+// ---------------------------------------------------------------------------
+
+/// Standard HTTP request method (RFC 9110 §9) plus `.Other` for extension methods.
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Head
+    Post
+    Put
+    Delete
+    Options
+    Patch
+    Connect
+    Trace
+    Other
+}
+
+/// Parse an uppercase HTTP method token (e.g. `"GET"`, `"HEAD"`, `"POST"`)
+/// with **0 heap allocations**.
+pub fn Method.parse(raw: [u8]) -> Method {
+    let n: u64 = raw.len()
+    if n == 3u64 {
+        if std.bytes.eq(raw, "GET") { return .Get }
+        if std.bytes.eq(raw, "PUT") { return .Put }
+    } else if n == 4u64 {
+        if std.bytes.eq(raw, "HEAD") { return .Head }
+        if std.bytes.eq(raw, "POST") { return .Post }
+    } else if n == 5u64 {
+        if std.bytes.eq(raw, "PATCH") { return .Patch }
+        if std.bytes.eq(raw, "TRACE") { return .Trace }
+    } else if n == 6u64 {
+        if std.bytes.eq(raw, "DELETE") { return .Delete }
+    } else if n == 7u64 {
+        if std.bytes.eq(raw, "OPTIONS") { return .Options }
+        if std.bytes.eq(raw, "CONNECT") { return .Connect }
+    }
+    .Other
+}
+
+/// Canonical uppercase wire name of `m`.
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
+        .Patch => "PATCH",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Other => "OTHER",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned HTTP Headers, Request & Response
+// ---------------------------------------------------------------------------
+
+/// Single owned HTTP header name/value pair.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Construct an owned [[Header]] with lowercase canonicalized ASCII name.
+pub fn Header.new(name: str, value: str) -> Header {
+    let n: u64 = name.len()
+    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        lb.push_byte(if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b })
+        i += 1u64
+    }
+    Header { name: lb.into_str_lossy(), value: value.clone() }
+}
+
+/// Ordered multi-map of owned HTTP headers with case-insensitive lookup.
+@derive(Eq, Show)
+pub struct Headers {
+    pub entries: Vec<Header>
+}
+
+/// Empty [[Headers]] map.
+pub fn Headers.new() -> Headers {
+    Headers { entries: Vec.new() }
+}
+
+/// Empty [[Headers]] map preallocated for `cap` entries.
+pub fn Headers.with_capacity(cap: u64) -> Headers {
+    Headers { entries: Vec.with_capacity(cap) }
+}
+
+/// Deep copy of `h`.
+pub fn Headers.duplicate(h: Headers) -> Headers {
+    let n: u64 = h.entries.len()
+    let out: Vec<Header> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(Header {
+            name: h.entries[i].name.clone(),
+            value: h.entries[i].value.clone(),
+        })
+        i += 1u64
+    }
+    Headers { entries: out }
+}
+
+/// Number of header entries stored in `h`.
+@inline(always)
+pub fn Headers.len(h: Headers) -> u64 {
+    h.entries.len()
+}
+
+/// Return `true` when `h` has no entries.
+@inline(always)
+pub fn Headers.is_empty(h: Headers) -> bool {
+    h.entries.len() == 0u64
+}
+
+/// Append a header entry without replacing existing entries of the same name.
+pub fn Headers.append(mut h: Headers, name: str, value: str) {
+    h.entries.push(Header.new(name, value))
+}
+
+/// Remove all entries matching `name` (ASCII case-insensitive).
+pub fn Headers.remove(mut h: Headers, name: [u8]) {
+    let n: u64 = h.entries.len()
+    let kept: Vec<Header> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if !header_name_eq_ci(h.entries[i].name, name) {
+            kept.push(Header {
+                name: h.entries[i].name.clone(),
+                value: h.entries[i].value.clone(),
+            })
+        }
+        i += 1u64
+    }
+    h.entries = kept
+}
+
+/// Replace all existing entries for `name` (case-insensitive) with a single
+/// `(name, value)` entry, or append if absent.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let norm: Header = Header.new(name, value)
+    let n: u64 = h.entries.len()
+    let kept: Vec<Header> = Vec.with_capacity(n + 1u64)
+    let placed: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        if header_name_eq_ci(h.entries[i].name, norm.name) {
+            if !placed {
+                kept.push(Header { name: norm.name.clone(), value: norm.value.clone() })
+                placed = true
+            }
+        } else {
+            kept.push(Header {
+                name: h.entries[i].name.clone(),
+                value: h.entries[i].value.clone(),
+            })
+        }
+        i += 1u64
+    }
+    if !placed {
+        kept.push(norm)
+    }
+    h.entries = kept
+}
+
+/// Return the FIRST value matching `name` (ASCII case-insensitive), matching
+/// Rust `http::HeaderMap::get`.
+pub fn Headers.get(h: Headers, name: [u8]) -> Option<str> {
+    let n: u64 = h.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if header_name_eq_ci(h.entries[i].name, name) {
+            return .Some(h.entries[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return all values matching `name` (ASCII case-insensitive) in insertion order.
+pub fn Headers.get_all(h: Headers, name: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = h.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if header_name_eq_ci(h.entries[i].name, name) {
+            out.push(h.entries[i].value.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Return `true` when at least one entry matches `name` (ASCII case-insensitive).
+pub fn Headers.contains(h: Headers, name: [u8]) -> bool {
+    let n: u64 = h.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if header_name_eq_ci(h.entries[i].name, name) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Owned HTTP request metadata (method, effective URI, and headers).
+@derive(Eq, Show)
+pub struct Request {
+    pub method: Method
+    pub uri: str
+    pub headers: Headers
+}
+
+/// Create an owned [[Request]] with empty headers.
+pub fn Request.new(method: Method, uri: str) -> Request {
+    Request { method: method, uri: uri.clone(), headers: Headers.new() }
+}
+
+/// Create an owned [[Request]] with existing headers.
+pub fn Request.with_headers(method: Method, uri: str, headers: Headers) -> Request {
+    Request { method: method, uri: uri.clone(), headers: headers.duplicate() }
+}
+
+/// Deep copy of `r`.
+pub fn Request.duplicate(r: Request) -> Request {
+    Request { method: r.method, uri: r.uri.clone(), headers: r.headers.duplicate() }
+}
+
+/// Builder helper: return a copy of `r` with `(name, value)` appended to headers.
+pub fn Request.header(r: Request, name: str, value: str) -> Request {
+    let out: Request = r.duplicate()
+    out.headers.append(name, value)
+    out
+}
+
+/// Owned HTTP response metadata (status code and headers).
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16
+    pub headers: Headers
+}
+
+/// Create an owned [[Response]] with empty headers.
+pub fn Response.new(status: u16) -> Response {
+    Response { status: status, headers: Headers.new() }
+}
+
+/// Create an owned [[Response]] with existing headers.
+pub fn Response.with_headers(status: u16, headers: Headers) -> Response {
+    Response { status: status, headers: headers.duplicate() }
+}
+
+/// Deep copy of `r`.
+pub fn Response.duplicate(r: Response) -> Response {
+    Response { status: r.status, headers: r.headers.duplicate() }
+}
+
+/// Builder helper: return a copy of `r` with `(name, value)` appended to headers.
+pub fn Response.header(r: Response, name: str, value: str) -> Response {
+    let out: Response = r.duplicate()
+    out.headers.append(name, value)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Span-Based View Types (`@derive(Copy, Eq, Show)`)
+// ---------------------------------------------------------------------------
+
+/// Offset and byte length inside a caller-owned flat byte buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u32
+    pub len: u32
+}
+
+/// Construct a [[ByteSpan]].
+@inline(always)
+pub fn ByteSpan.new(start: u32, len: u32) -> ByteSpan {
+    ByteSpan { start: start, len: len }
+}
+
+/// Empty [[ByteSpan]].
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u32, len: 0u32 }
+}
+
+/// Extract the referenced byte slice from `buf`.
+@inline(always)
+pub fn ByteSpan.slice(sp: ByteSpan, buf: [u8]) -> [u8] {
+    let s: u64 = sp.start.to_u64()
+    let e: u64 = s + sp.len.to_u64()
+    buf[s..e]
+}
+
+/// Zero-allocation header entry referencing name and value slices in a flat buffer.
+@derive(Copy, Eq, Show)
+pub struct HeaderSpan {
+    pub name: ByteSpan
+    pub value: ByteSpan
+}
+
+/// Construct a [[HeaderSpan]].
+@inline(always)
+pub fn HeaderSpan.new(name: ByteSpan, value: ByteSpan) -> HeaderSpan {
+    HeaderSpan { name: name, value: value }
+}
+
+/// Empty [[HeaderSpan]].
+@inline(always)
+pub fn HeaderSpan.empty() -> HeaderSpan {
+    HeaderSpan { name: ByteSpan.empty(), value: ByteSpan.empty() }
+}
+
+/// Zero-allocation request view referencing a flat byte buffer and header span array.
+@derive(Copy, Eq, Show)
+pub struct RequestView {
+    pub method: Method
+    pub uri: ByteSpan
+    pub headers_start: u32
+    pub headers_len: u32
+}
+
+/// Zero-allocation response view referencing a flat byte buffer and header span array.
+@derive(Copy, Eq, Show)
+pub struct ResponseView {
+    pub status: u16
+    pub headers_start: u32
+    pub headers_len: u32
+}
+
+/// Output summary produced by zero-allocation header writers (`response_headers_into`,
+/// `revalidation_headers_into`, `after_response_into`), reporting how many header
+/// spans and scratch bytes were written into the caller's stack buffers.
+@derive(Copy, Eq, Show)
+pub struct OutHeaders {
+    pub count: u64
+    pub bytes_used: u64
+}
+
+/// Look up the FIRST header value matching lowercase `name_lower` inside
+/// `spans[start..start + len]` with **0 heap allocations**.
+pub fn find_header_span(
+    buf: [u8],
+    spans: [HeaderSpan],
+    start: u64,
+    len: u64,
+    name_lower: [u8],
+) -> Option<ByteSpan> {
+    let i: u64 = 0u64
+    while i < len {
+        let hs: HeaderSpan = spans[start + i]
+        if header_eq_lower(hs.name.slice(buf), name_lower) {
+            return .Some(hs.value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Look up the FIRST header value matching arbitrary-case `name` inside
+/// `spans[start..start + len]` with **0 heap allocations**.
+pub fn find_header_span_ci(
+    buf: [u8],
+    spans: [HeaderSpan],
+    start: u64,
+    len: u64,
+    name: [u8],
+) -> Option<ByteSpan> {
+    let i: u64 = 0u64
+    while i < len {
+        let hs: HeaderSpan = spans[start + i]
+        if header_name_eq_ci(hs.name.slice(buf), name) {
+            return .Some(hs.value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Return `true` when any header in `spans[start..start + len]` matches lowercase
+/// `name_lower`.
+pub fn has_header_span(
+    buf: [u8],
+    spans: [HeaderSpan],
+    start: u64,
+    len: u64,
+    name_lower: [u8],
+) -> bool {
+    find_header_span(buf, spans, start, len, name_lower) is .Some(_)
+}

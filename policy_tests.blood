@@ -1,0 +1,789 @@
+/// Comprehensive RFC 9111 / RFC 7234 / `http-cache-semantics 3.0.0` unit and
+/// integration test suite covering cacheability, freshness, staleness, `Vary`,
+/// `Age`, `Expires`, `Last-Modified` heuristic, `Warning`, `Pragma`, cargo-cult
+/// stripping, hop-by-hop filtering, conditional revalidation, and `304` merges.
+namespace http_cache_policy
+
+priv const T0: u64 = 1_700_000_000u64 // Tue, 14 Nov 2023 22:13:20 GMT
+
+priv fn get_req(uri: str) -> Request {
+    Request.new(.Get, uri).header("host", "example.com")
+}
+
+// ---------------------------------------------------------------------------
+// 1. Storability Matrix (Methods, Statuses, Directives, Auth, Shared vs Private)
+// ---------------------------------------------------------------------------
+
+test "policy_storable_default_and_understood_statuses" {
+    let cacheable_defaults: [u16; 11] = [
+        200u16, 203u16, 204u16, 300u16, 301u16, 308u16, 404u16, 405u16, 410u16, 414u16, 501u16,
+    ]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let p: CachePolicy = CachePolicy.new(get_req("/a"), Response.new(cacheable_defaults[i]), T0)
+        assert p.is_storable()
+        i += 1u64
+    }
+
+    // 302, 303, 307 are understood but require explicit expiration or `public`
+    let conditional_codes: [u16; 3] = [302u16, 303u16, 307u16]
+    let j: u64 = 0u64
+    while j < 3u64 {
+        let code: u16 = conditional_codes[j]
+        let p_bare: CachePolicy = CachePolicy.new(get_req("/r"), Response.new(code), T0)
+        assert !p_bare.is_storable()
+        let p_ma: CachePolicy = CachePolicy.new(
+            get_req("/r"),
+            Response.new(code).header("cache-control", "max-age=60"),
+            T0,
+        )
+        assert p_ma.is_storable()
+        let p_pub: CachePolicy = CachePolicy.new(
+            get_req("/r"),
+            Response.new(code).header("cache-control", "public"),
+            T0,
+        )
+        assert p_pub.is_storable()
+        j += 1u64
+    }
+
+    // 206 Partial Content and 500/503/401/403 are NOT understood
+    let non_understood: [u16; 6] = [201u16, 206u16, 400u16, 401u16, 403u16, 500u16]
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let p: CachePolicy = CachePolicy.new(
+            get_req("/x"),
+            Response.new(non_understood[k]).header("cache-control", "public, max-age=3600"),
+            T0,
+        )
+        assert !p.is_storable()
+        k += 1u64
+    }
+}
+
+test "policy_storable_methods_get_head_post_put_delete" {
+    let ok_res: Response = Response.new(200u16).header("cache-control", "max-age=60")
+    assert CachePolicy.new(Request.new(.Get, "/a"), ok_res, T0).is_storable()
+    assert CachePolicy.new(Request.new(.Head, "/a"), ok_res, T0).is_storable()
+    // POST is storable ONLY with explicit expiration
+    assert CachePolicy.new(Request.new(.Post, "/a"), ok_res, T0).is_storable()
+    assert !CachePolicy.new(Request.new(.Post, "/a"), Response.new(200u16), T0).is_storable()
+    assert !CachePolicy.new(Request.new(.Post, "/a"), Response.new(200u16).header("cache-control", "public"), T0).is_storable()
+    assert !CachePolicy.new(Request.new(.Put, "/a"), ok_res, T0).is_storable()
+    assert !CachePolicy.new(Request.new(.Delete, "/a"), ok_res, T0).is_storable()
+    assert !CachePolicy.new(Request.new(.Patch, "/a"), ok_res, T0).is_storable()
+}
+
+test "policy_no_store_private_and_authorization" {
+    let req_ns: Request = get_req("/a").header("cache-control", "no-store")
+    let res_ma: Response = Response.new(200u16).header("cache-control", "max-age=3600")
+    assert !CachePolicy.new(req_ns, res_ma, T0).is_storable()
+
+    let res_ns: Response = Response.new(200u16).header("cache-control", "no-store, max-age=3600")
+    assert !CachePolicy.new(get_req("/a"), res_ns, T0).is_storable()
+
+    // `private` forbidden in shared cache, allowed in private cache
+    let res_priv: Response = Response.new(200u16).header("cache-control", "private, max-age=120")
+    assert !CachePolicy.new_options(get_req("/a"), res_priv, T0, CacheOptions.default()).is_storable()
+    let p_priv: CachePolicy = CachePolicy.new_options(get_req("/a"), res_priv, T0, CacheOptions.private_cache())
+    assert p_priv.is_storable()
+    assert p_priv.max_age() == 120u64
+
+    // `Authorization` in shared cache requires must-revalidate, public, or s-maxage
+    let req_auth: Request = get_req("/me").header("authorization", "Bearer tok")
+    assert !CachePolicy.new(req_auth, res_ma, T0).is_storable()
+    assert CachePolicy.new_options(req_auth, res_ma, T0, CacheOptions.private_cache()).is_storable()
+    assert CachePolicy.new(req_auth, Response.new(200u16).header("cache-control", "public, max-age=60"), T0).is_storable()
+    assert CachePolicy.new(req_auth, Response.new(200u16).header("cache-control", "must-revalidate, max-age=60"), T0).is_storable()
+    assert CachePolicy.new(req_auth, Response.new(200u16).header("cache-control", "s-maxage=60"), T0).is_storable()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Freshness Lifetime (`max_age`, `s-maxage`, `Expires`, `Last-Modified`, `immutable`)
+// ---------------------------------------------------------------------------
+
+test "policy_s_maxage_and_proxy_revalidate_shared_vs_private" {
+    let res: Response = Response.new(200u16).header("cache-control", "max-age=60, s-maxage=300")
+    let shared_p: CachePolicy = CachePolicy.new_options(get_req("/a"), res, T0, CacheOptions.default())
+    let priv_p: CachePolicy = CachePolicy.new_options(get_req("/a"), res, T0, CacheOptions.private_cache())
+    assert shared_p.max_age() == 300u64
+    assert priv_p.max_age() == 60u64
+
+    // `proxy-revalidate` zeroes max_age on shared cache, not on private cache
+    let res_pr: Response = Response.new(200u16).header("cache-control", "proxy-revalidate, max-age=120")
+    assert CachePolicy.new_options(get_req("/a"), res_pr, T0, CacheOptions.default()).max_age() == 0u64
+    assert CachePolicy.new_options(get_req("/a"), res_pr, T0, CacheOptions.private_cache()).max_age() == 120u64
+}
+
+test "policy_set_cookie_shared_vs_private_and_opt_in" {
+    let res_ck: Response = Response.new(200u16)
+        .header("set-cookie", "sid=abc")
+        .header("cache-control", "max-age=600")
+    let sh: CachePolicy = CachePolicy.new_options(get_req("/a"), res_ck, T0, CacheOptions.default())
+    assert sh.is_storable()
+    assert sh.max_age() == 0u64
+
+    let pr: CachePolicy = CachePolicy.new_options(get_req("/a"), res_ck, T0, CacheOptions.private_cache())
+    assert pr.max_age() == 600u64
+
+    let res_ck_pub: Response = res_ck.header("cache-control", "public")
+    assert CachePolicy.new(get_req("/a"), res_ck_pub, T0).max_age() == 600u64
+
+    let res_ck_imm: Response = res_ck.header("cache-control", "immutable")
+    assert CachePolicy.new(get_req("/a"), res_ck_imm, T0).max_age() == 600u64
+}
+
+test "policy_expires_and_server_date_clock_skew" {
+    // Date is 2023-11-14 22:13:20 GMT (T0); Expires is T0 + 1800
+    let date_s: str = format_imf_fixdate(T0.to_i64()) ?? ""
+    let exp_s: str = format_imf_fixdate((T0 + 1800u64).to_i64()) ?? ""
+    let res: Response = Response.new(200u16).header("date", date_s).header("expires", exp_s)
+    // Even if local clock `response_time` is skewed by +500s, freshness uses `Expires - Date`
+    let p: CachePolicy = CachePolicy.new(get_req("/a"), res, T0 + 500u64)
+    assert p.max_age() == 1800u64
+    assert p.time_to_live(T0 + 500u64) == 1800u64
+    assert p.time_to_live(T0 + 600u64) == 1700u64
+
+    // Invalid `Expires: 0` means already expired (0s), even with `immutable`
+    let res_zero: Response = Response.new(200u16)
+        .header("expires", "0")
+        .header("cache-control", "immutable")
+    assert CachePolicy.new(get_req("/a"), res_zero, T0).max_age() == 0u64
+
+    // `max-age` overrides `Expires`
+    let res_override: Response = Response.new(200u16)
+        .header("expires", "0")
+        .header("cache-control", "max-age=90")
+    assert CachePolicy.new(get_req("/a"), res_override, T0).max_age() == 90u64
+}
+
+test "policy_last_modified_heuristic_and_warning_113" {
+    // Last-Modified is 100 days before Date -> 10% heuristic = 10 days (864_000 s)
+    let lm_ts: u64 = T0 - 100u64 * ONE_DAY_SECS
+    let date_s: str = format_imf_fixdate(T0.to_i64()) ?? ""
+    let lm_s: str = format_imf_fixdate(lm_ts.to_i64()) ?? ""
+    let res: Response = Response.new(200u16).header("date", date_s).header("last-modified", lm_s)
+    let p: CachePolicy = CachePolicy.new(get_req("/a"), res, T0)
+    assert !p.has_explicit_expiration()
+    assert p.max_age() == 10u64 * ONE_DAY_SECS
+
+    // At age = 1000s (<= 24h): NO Warning 113
+    let r_early: Response = p.response_headers(T0 + 1000u64)
+    assert r_early.headers.get("warning") is .None
+    assert r_early.headers.get("age") == .Some("1000")
+
+    // At age = 25h (> 24h): MUST include Warning 113
+    let r_late: Response = p.response_headers(T0 + 90_000u64)
+    assert r_late.headers.get("warning") == .Some(WARNING_113_HEURISTIC)
+    assert r_late.headers.get("age") == .Some("90000")
+}
+
+test "policy_immutable_and_pragma_and_cargo_cult" {
+    // `immutable` without max-age uses immutable_min_time_to_live_secs (24h default)
+    let p_imm: CachePolicy = CachePolicy.new(
+        get_req("/bundle.js"),
+        Response.new(200u16).header("cache-control", "immutable"),
+        T0,
+    )
+    assert p_imm.max_age() == ONE_DAY_SECS
+
+    // `immutable` with explicit max-age still uses explicit max-age
+    let p_imm_ma: CachePolicy = CachePolicy.new(
+        get_req("/bundle.js"),
+        Response.new(200u16).header("cache-control", "immutable, max-age=120"),
+        T0,
+    )
+    assert p_imm_ma.max_age() == 120u64
+
+    // Response `Pragma: no-cache` acts as `no-cache` when no `Cache-Control` is present
+    let res_pragma: Response = Response.new(200u16)
+        .header("pragma", "no-cache")
+        .header("expires", format_imf_fixdate((T0 + 3600u64).to_i64()) ?? "")
+    let p_pr: CachePolicy = CachePolicy.new(get_req("/p"), res_pragma, T0)
+    assert p_pr.max_age() == 0u64
+
+    // Cargo-cult PHP headers ignored ONLY when ignore_cargo_cult == true
+    let res_cc: Response = Response.new(200u16)
+        .header("cache-control", "no-store, no-cache, must-revalidate, post-check=0, pre-check=0")
+        .header("pragma", "no-cache")
+        .header("expires", "Thu, 19 Nov 1981 08:52:00 GMT")
+        .header("last-modified", format_imf_fixdate((T0 - 10_000u64).to_i64()) ?? "")
+    let p_strict: CachePolicy = CachePolicy.new(get_req("/php"), res_cc, T0)
+    assert !p_strict.is_storable()
+
+    let opts_cc: CacheOptions = CacheOptions { ignore_cargo_cult: true, ..CacheOptions.default() }
+    let p_ignored: CachePolicy = CachePolicy.new_options(get_req("/php"), res_cc, T0, opts_cc)
+    assert p_ignored.is_storable()
+    assert p_ignored.max_age() == 1000u64
+    assert !p_ignored.res.headers.contains("expires")
+    assert !p_ignored.res.headers.contains("pragma")
+}
+
+// ---------------------------------------------------------------------------
+// 3. `Age`, `before_request`, `Vary`, and Request Cache-Control Constraints
+// ---------------------------------------------------------------------------
+
+test "policy_age_ttl_and_is_stale_boundary" {
+    let res: Response = Response.new(200u16)
+        .header("cache-control", "max-age=100")
+        .header("age", "25")
+    let p: CachePolicy = CachePolicy.new(get_req("/a"), res, T0)
+    assert p.age(T0) == 25u64
+    assert p.time_to_live(T0) == 75u64
+    assert !p.is_stale(T0)
+
+    // At T0 + 74 -> age 99 -> fresh (ttl 1)
+    assert p.age(T0 + 74u64) == 99u64
+    assert p.time_to_live(T0 + 74u64) == 1u64
+    assert !p.is_stale(T0 + 74u64)
+
+    // At T0 + 75 -> age 100 == max_age -> STALE!
+    assert p.age(T0 + 75u64) == 100u64
+    assert p.time_to_live(T0 + 75u64) == 0u64
+    assert p.is_stale(T0 + 75u64)
+
+    // Clock going backwards (now < response_time) does not underflow
+    assert p.age(T0 - 50u64) == 25u64
+}
+
+test "policy_vary_matching_single_multi_and_star" {
+    let req1: Request = get_req("/doc")
+        .header("accept-encoding", "gzip")
+        .header("accept-language", "en-US")
+    let res1: Response = Response.new(200u16)
+        .header("cache-control", "max-age=600")
+        .header("vary", "Accept-Encoding, Accept-Language")
+    let p: CachePolicy = CachePolicy.new(req1, res1, T0)
+
+    assert p.vary_matches(req1)
+    assert p.before_request(req1, T0 + 10u64).satisfies_without_revalidation()
+
+    let req_diff_enc: Request = get_req("/doc")
+        .header("accept-encoding", "br")
+        .header("accept-language", "en-US")
+    assert !p.vary_matches(req_diff_enc)
+    match p.before_request(req_diff_enc, T0 + 10u64) {
+        .Stale { matches, .. } => assert !matches,
+        .Fresh(_) => assert false,
+    }
+
+    let req_missing_lang: Request = get_req("/doc").header("accept-encoding", "gzip")
+    assert !p.vary_matches(req_missing_lang)
+
+    // `Vary: *` never matches and forces max_age == 0
+    let p_star: CachePolicy = CachePolicy.new(
+        req1,
+        Response.new(200u16).header("cache-control", "max-age=600").header("vary", "*"),
+        T0,
+    )
+    assert p_star.max_age() == 0u64
+    assert !p_star.vary_matches(req1)
+}
+
+test "policy_before_request_constraints_and_max_stale" {
+    let req1: Request = get_req("/item")
+    let res1: Response = Response.new(200u16).header("cache-control", "max-age=100")
+    let p: CachePolicy = CachePolicy.new(req1, res1, T0)
+
+    // Fresh normally at T0 + 50
+    assert p.before_request(req1, T0 + 50u64).satisfies_without_revalidation()
+
+    // Request `no-cache` or `Pragma: no-cache` forces stale
+    assert !p.before_request(req1.header("cache-control", "no-cache"), T0 + 10u64).satisfies_without_revalidation()
+    assert !p.before_request(req1.header("pragma", "no-cache"), T0 + 10u64).satisfies_without_revalidation()
+
+    // Request `max-age`: age > req_max_age -> stale; age == req_max_age -> fresh
+    assert p.before_request(req1.header("cache-control", "max-age=50"), T0 + 50u64).satisfies_without_revalidation()
+    assert !p.before_request(req1.header("cache-control", "max-age=49"), T0 + 50u64).satisfies_without_revalidation()
+    assert p.before_request(req1.header("cache-control", "max-age=0"), T0).satisfies_without_revalidation()
+    assert !p.before_request(req1.header("cache-control", "max-age=0"), T0 + 1u64).satisfies_without_revalidation()
+
+    // Request `min-fresh`: ttl < min_fresh -> stale; ttl == min_fresh -> fresh
+    assert p.before_request(req1.header("cache-control", "min-fresh=50"), T0 + 50u64).satisfies_without_revalidation()
+    assert !p.before_request(req1.header("cache-control", "min-fresh=51"), T0 + 50u64).satisfies_without_revalidation()
+
+    // Stale at T0 + 120 (staleness = 20): allowed with `max-stale` (unbounded) or `max-stale=21`, NOT `max-stale=20`
+    assert !p.before_request(req1, T0 + 120u64).satisfies_without_revalidation()
+    assert p.before_request(req1.header("cache-control", "max-stale"), T0 + 120u64).satisfies_without_revalidation()
+    assert p.before_request(req1.header("cache-control", "max-stale=21"), T0 + 120u64).satisfies_without_revalidation()
+    assert !p.before_request(req1.header("cache-control", "max-stale=20"), T0 + 120u64).satisfies_without_revalidation()
+
+    // `must-revalidate` forbids `max-stale`
+    let p_mr: CachePolicy = CachePolicy.new(
+        req1,
+        Response.new(200u16).header("cache-control", "max-age=100, must-revalidate"),
+        T0,
+    )
+    assert !p_mr.before_request(req1.header("cache-control", "max-stale"), T0 + 120u64).satisfies_without_revalidation()
+}
+
+test "policy_before_request_uri_host_method_and_head_revalidation" {
+    let req1: Request = get_req("/v1/a")
+    let res1: Response = Response.new(200u16)
+        .header("cache-control", "max-age=60")
+        .header("etag", "\"v1\"")
+    let p: CachePolicy = CachePolicy.new(req1, res1, T0)
+
+    // Different URI -> Stale, matches=false, no revalidation headers added
+    match p.before_request(get_req("/v1/b"), T0 + 5u64) {
+        .Stale { request, matches } => {
+            assert !matches
+            assert request.headers.get("if-none-match") is .None
+        },
+        .Fresh(_) => assert false,
+    }
+
+    // Different Host -> Stale, matches=false
+    let req_host: Request = Request.new(.Get, "/v1/a").header("host", "other.com")
+    match p.before_request(req_host, T0 + 5u64) {
+        .Stale { matches, .. } => assert !matches,
+        .Fresh(_) => assert false,
+    }
+
+    // HEAD against stored GET -> matches=false, but may_revalidate=true so If-None-Match IS added!
+    let head_req: Request = Request.new(.Head, "/v1/a").header("host", "example.com")
+    match p.before_request(head_req, T0 + 5u64) {
+        .Stale { request, matches } => {
+            assert !matches
+            assert request.headers.get("if-none-match") == .Some("\"v1\"")
+        },
+        .Fresh(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Hop-by-Hop Filtering, Revalidation Headers & `304 Not Modified` Merge
+// ---------------------------------------------------------------------------
+
+test "policy_hop_by_hop_connection_and_warning_stripping" {
+    let res: Response = Response.new(200u16)
+        .header("cache-control", "max-age=300")
+        .header("connection", "keep-alive, X-Custom-Hop")
+        .header("keep-alive", "timeout=5")
+        .header("te", "trailers")
+        .header("transfer-encoding", "chunked")
+        .header("x-custom-hop", "secret")
+        .header("x-keep", "visible")
+        .header("warning", "110 - \"Response is Stale\", 299 - \"Keep Me\"")
+    let p: CachePolicy = CachePolicy.new(get_req("/h"), res, T0)
+    match p.before_request(get_req("/h"), T0 + 12u64) {
+        .Fresh(out) => {
+            assert out.status == 200u16
+            assert out.headers.get("x-keep") == .Some("visible")
+            assert out.headers.get("age") == .Some("12")
+            assert out.headers.get("date") == format_imf_fixdate((T0 + 12u64).to_i64())
+            assert out.headers.get("warning") == .Some("299 - \"Keep Me\"")
+            assert !out.headers.contains("connection")
+            assert !out.headers.contains("keep-alive")
+            assert !out.headers.contains("te")
+            assert !out.headers.contains("transfer-encoding")
+            assert !out.headers.contains("x-custom-hop")
+        },
+        .Stale { .. } => assert false,
+    }
+}
+
+test "policy_revalidation_headers_strong_and_weak_validators" {
+    let lm: str = "Wed, 21 Oct 2015 07:28:00 GMT"
+    let res: Response = Response.new(200u16)
+        .header("cache-control", "max-age=10")
+        .header("etag", "W/\"weak-1\"")
+        .header("last-modified", lm)
+    let p: CachePolicy = CachePolicy.new(get_req("/r"), res, T0)
+
+    // Simple GET allows weak validators (W/ ETag + If-Modified-Since) and strips If-Range
+    let r_get: Request = p.revalidation_headers(
+        get_req("/r")
+            .header("if-range", "\"old\"")
+            .header("if-none-match", "\"client-etag\""),
+    )
+    assert !r_get.headers.contains("if-range")
+    assert r_get.headers.get("if-none-match") == .Some("\"client-etag\", W/\"weak-1\"")
+    assert r_get.headers.get("if-modified-since") == .Some(lm.clone())
+
+    // Request with `If-Match` forbids weak validators -> removes If-Modified-Since & W/ ETag
+    let r_strong: Request = p.revalidation_headers(
+        get_req("/r")
+            .header("if-match", "\"x\"")
+            .header("if-none-match", "\"strong-client\""),
+    )
+    assert !r_strong.headers.contains("if-modified-since")
+    assert r_strong.headers.get("if-none-match") == .Some("\"strong-client\"")
+
+    // Non-storable policy strips If-None-Match and If-Modified-Since
+    let p_ns: CachePolicy = CachePolicy.new(
+        get_req("/ns"),
+        Response.new(200u16).header("cache-control", "no-store").header("etag", "\"x\""),
+        T0,
+    )
+    let r_ns: Request = p_ns.revalidation_headers(
+        get_req("/ns").header("if-none-match", "\"client\"").header("if-modified-since", lm),
+    )
+    assert !r_ns.headers.contains("if-none-match")
+    assert !r_ns.headers.contains("if-modified-since")
+}
+
+test "policy_after_response_304_not_modified_and_excluded_headers" {
+    let req1: Request = get_req("/asset.css")
+    let res1: Response = Response.new(200u16)
+        .header("cache-control", "max-age=60")
+        .header("etag", "\"abc123\"")
+        .header("content-length", "4096")
+        .header("content-encoding", "gzip")
+        .header("x-version", "1")
+    let p1: CachePolicy = CachePolicy.new(req1, res1, T0)
+
+    // 304 Not Modified with matching ETag updates cache-control & x-version,
+    // but MUST NOT overwrite content-length or content-encoding!
+    let res304: Response = Response.new(304u16)
+        .header("cache-control", "max-age=600")
+        .header("etag", "\"abc123\"")
+        .header("content-length", "0")
+        .header("content-encoding", "identity")
+        .header("x-version", "2")
+
+    match p1.after_response(req1, res304, T0 + 100u64) {
+        .NotModified { policy, response } => {
+            assert response.status == 200u16
+            assert policy.max_age() == 600u64
+            assert policy.time_to_live(T0 + 150u64) == 550u64
+            assert response.headers.get("content-length") == .Some("4096")
+            assert response.headers.get("content-encoding") == .Some("gzip")
+            assert response.headers.get("x-version") == .Some("2")
+            assert response.headers.get("age") == .Some("0")
+        },
+        .Modified { .. } => assert false,
+    }
+
+    // 304 with mismatched ETag -> Modified!
+    let res304_bad: Response = Response.new(304u16).header("etag", "\"different\"")
+    match p1.after_response(req1, res304_bad, T0 + 100u64) {
+        .Modified { response, .. } => assert response.status == 304u16,
+        .NotModified { .. } => assert false,
+    }
+
+    // 200 OK full replacement -> Modified!
+    let res200_new: Response = Response.new(200u16)
+        .header("cache-control", "max-age=900")
+        .header("etag", "\"def456\"")
+        .header("content-length", "8192")
+    match p1.after_response(req1, res200_new, T0 + 100u64) {
+        .Modified { policy, response } => {
+            assert response.status == 200u16
+            assert policy.max_age() == 900u64
+            assert response.headers.get("content-length") == .Some("8192")
+            assert response.headers.get("etag") == .Some("\"def456\"")
+        },
+        .NotModified { .. } => assert false,
+    }
+}
+
+test "policy_after_response_304_weak_etag_last_modified_and_validatorless" {
+    let req: Request = get_req("/doc")
+
+    // Weak stored ETag vs strong 304 ETag with same opaque tag -> NotModified
+    let p_w: CachePolicy = CachePolicy.new(
+        req,
+        Response.new(200u16).header("cache-control", "max-age=10").header("etag", "W/\"tag1\""),
+        T0,
+    )
+    let rv_w: RevalidatedPolicy = p_w.revalidated_policy(
+        req,
+        Response.new(304u16).header("etag", "\"tag1\"").header("cache-control", "max-age=50"),
+        T0 + 20u64,
+    )
+    assert rv_w.matches
+    assert rv_w.policy.max_age() == 50u64
+
+    // Last-Modified only match vs mismatch
+    let lm: str = "Wed, 21 Oct 2015 07:28:00 GMT"
+    let p_lm: CachePolicy = CachePolicy.new(
+        req,
+        Response.new(200u16).header("cache-control", "max-age=10").header("last-modified", lm),
+        T0,
+    )
+    assert p_lm.revalidated_policy(req, Response.new(304u16).header("last-modified", lm), T0 + 20u64).matches
+    assert !p_lm.revalidated_policy(req, Response.new(304u16).header("last-modified", "Thu, 22 Oct 2015 07:28:00 GMT"), T0 + 20u64).matches
+
+    // Validatorless 304 when stored response also lacks both ETag and Last-Modified -> NotModified
+    let p_none: CachePolicy = CachePolicy.new(
+        req,
+        Response.new(200u16).header("cache-control", "max-age=10"),
+        T0,
+    )
+    assert p_none.revalidated_policy(
+        req,
+        Response.new(304u16).header("cache-control", "max-age=90"),
+        T0 + 20u64,
+    ).matches
+}
+
+// ---------------------------------------------------------------------------
+// 5. Additional RFC 9111 & Upstream Edge-Case Matrix Tests
+// ---------------------------------------------------------------------------
+
+test "policy_post_explicit_expiration_shared_vs_private" {
+    let exp: str = format_imf_fixdate((T0 + 600u64).to_i64()) ?? ""
+    let res_exp: Response = Response.new(200u16).header("expires", exp)
+    assert CachePolicy.new(Request.new(.Post, "/submit"), res_exp, T0).is_storable()
+
+    // POST with s-maxage only: explicit expiration on shared cache, NOT on private cache!
+    let res_smax: Response = Response.new(200u16).header("cache-control", "s-maxage=120")
+    assert CachePolicy.new_options(Request.new(.Post, "/submit"), res_smax, T0, CacheOptions.default()).is_storable()
+    assert !CachePolicy.new_options(Request.new(.Post, "/submit"), res_smax, T0, CacheOptions.private_cache()).is_storable()
+}
+
+test "policy_shared_authorization_strict_exceptions" {
+    let req_auth: Request = get_req("/secure").header("authorization", "Basic dXNlcjpwYXNz")
+    // immutable alone does NOT allow storing authenticated responses in shared cache
+    assert !CachePolicy.new(req_auth, Response.new(200u16).header("cache-control", "immutable"), T0).is_storable()
+    // s-maxage allows storing authenticated responses in shared cache
+    let p_sm: CachePolicy = CachePolicy.new(req_auth, Response.new(200u16).header("cache-control", "s-maxage=45"), T0)
+    assert p_sm.is_storable()
+    assert p_sm.max_age() == 45u64
+}
+
+test "policy_multiple_cache_control_headers_merged_and_conflict" {
+    let res_ok: Response = Response.new(200u16)
+        .header("cache-control", "public")
+        .header("cache-control", "max-age=180")
+    let p_ok: CachePolicy = CachePolicy.new(get_req("/m"), res_ok, T0)
+    assert p_ok.is_storable()
+    assert p_ok.max_age() == 180u64
+    assert !p_ok.response_cache_control().must_revalidate()
+
+    let res_conflict: Response = Response.new(200u16)
+        .header("cache-control", "max-age=60")
+        .header("cache-control", "max-age=120")
+    let p_cf: CachePolicy = CachePolicy.new(get_req("/m"), res_conflict, T0)
+    assert p_cf.max_age() == 60u64
+    assert p_cf.response_cache_control().must_revalidate()
+    // Because must-revalidate was raised by conflict, max-stale MUST be rejected
+    assert !p_cf.before_request(get_req("/m").header("cache-control", "max-stale"), T0 + 90u64).satisfies_without_revalidation()
+}
+
+test "policy_expires_past_pre_1970_and_immutable_interaction" {
+    let date_s: str = format_imf_fixdate(T0.to_i64()) ?? ""
+    let past_s: str = format_imf_fixdate((T0 - 500u64).to_i64()) ?? ""
+    let res_past: Response = Response.new(200u16).header("date", date_s).header("expires", past_s)
+    assert CachePolicy.new(get_req("/e"), res_past, T0).max_age() == 0u64
+
+    // Valid pre-1970 Expires clamps to epoch 0 -> delta 0, then immutable lifts to 24h
+    let res_pre70: Response = Response.new(200u16)
+        .header("date", date_s)
+        .header("expires", "Wed, 31 Dec 1969 23:59:59 GMT")
+        .header("cache-control", "immutable")
+    assert CachePolicy.new(get_req("/e"), res_pre70, T0).max_age() == ONE_DAY_SECS
+}
+
+test "policy_last_modified_custom_heuristic_zero_and_future" {
+    let date_s: str = format_imf_fixdate(T0.to_i64()) ?? ""
+    let lm_past: str = format_imf_fixdate((T0 - 4000u64).to_i64()) ?? ""
+    let res: Response = Response.new(200u16).header("date", date_s).header("last-modified", lm_past)
+
+    let opts_25: CacheOptions = CacheOptions { cache_heuristic: 0.25f32, ..CacheOptions.default() }
+    assert CachePolicy.new_options(get_req("/h"), res, T0, opts_25).max_age() == 1000u64
+
+    let opts_0: CacheOptions = CacheOptions { cache_heuristic: 0.0f32, ..CacheOptions.default() }
+    assert CachePolicy.new_options(get_req("/h"), res, T0, opts_0).max_age() == 0u64
+
+    // Future Last-Modified (> Date) yields 0s heuristic
+    let lm_future: str = format_imf_fixdate((T0 + 5000u64).to_i64()) ?? ""
+    let res_fut: Response = Response.new(200u16).header("date", date_s).header("last-modified", lm_future)
+    assert CachePolicy.new(get_req("/h"), res_fut, T0).max_age() == 0u64
+}
+
+test "policy_warning_113_conditions" {
+    // Explicit max-age > 24h at age > 24h MUST NOT emit Warning 113
+    let p_exp: CachePolicy = CachePolicy.new(
+        get_req("/w"),
+        Response.new(200u16).header("cache-control", "max-age=200000"),
+        T0,
+    )
+    assert p_exp.response_headers(T0 + 100_000u64).headers.get("warning") is .None
+
+    // Heuristic max-age <= 24h MUST NOT emit Warning 113 even at age > 24h
+    let lm_short: str = format_imf_fixdate((T0 - 100_000u64).to_i64()) ?? ""
+    let p_short: CachePolicy = CachePolicy.new(
+        get_req("/w"),
+        Response.new(200u16)
+            .header("date", format_imf_fixdate(T0.to_i64()) ?? "")
+            .header("last-modified", lm_short),
+        T0,
+    )
+    assert p_short.max_age() == 10_000u64
+    assert p_short.response_headers(T0 + 100_000u64).headers.get("warning") is .None
+}
+
+test "policy_warning_multi_header_1xx_stripped_2xx_preserved" {
+    let res: Response = Response.new(200u16)
+        .header("cache-control", "max-age=300")
+        .header("warning", "110 - \"Stale\", 214 - \"Transformation applied\"")
+        .header("warning", "112 - \"Disconnected\", 299 - \"Misc\"")
+    let p: CachePolicy = CachePolicy.new(get_req("/w"), res, T0)
+    let out: Response = p.response_headers(T0 + 5u64)
+    assert out.headers.get("warning") == .Some("214 - \"Transformation applied\", 299 - \"Misc\"")
+}
+
+test "policy_vary_multiple_headers_and_case_sensitivity" {
+    let req1: Request = get_req("/v")
+        .header("Accept-Encoding", "gzip")
+        .header("Accept-Language", "pt-BR")
+    let res1: Response = Response.new(200u16)
+        .header("cache-control", "max-age=300")
+        .header("vary", "accept-encoding")
+        .header("vary", "ACCEPT-LANGUAGE")
+    let p: CachePolicy = CachePolicy.new(req1, res1, T0)
+    assert p.vary_matches(req1)
+
+    // Value comparison is case-sensitive (`gzip` != `GZIP`)
+    let req_upper_val: Request = get_req("/v")
+        .header("accept-encoding", "GZIP")
+        .header("accept-language", "pt-BR")
+    assert !p.vary_matches(req_upper_val)
+
+    // Multi-token Vary containing `*` fails to match
+    let p_vstar: CachePolicy = CachePolicy.new(
+        req1,
+        Response.new(200u16).header("cache-control", "max-age=300").header("vary", "Accept-Encoding, *"),
+        T0,
+    )
+    assert !p_vstar.vary_matches(req1)
+}
+
+test "policy_response_no_cache_is_storable_and_revalidates" {
+    let res: Response = Response.new(200u16)
+        .header("cache-control", "no-cache")
+        .header("etag", "\"rev-7\"")
+    let p: CachePolicy = CachePolicy.new(get_req("/nc"), res, T0)
+    assert p.is_storable()
+    assert p.max_age() == 0u64
+    assert p.is_stale(T0)
+    match p.before_request(get_req("/nc"), T0) {
+        .Stale { request, matches } => {
+            assert matches
+            assert request.headers.get("if-none-match") == .Some("\"rev-7\"")
+        },
+        .Fresh(_) => assert false,
+    }
+}
+
+test "policy_revalidation_forbids_weak_triggers" {
+    let lm: str = "Wed, 21 Oct 2015 07:28:00 GMT"
+    let res: Response = Response.new(200u16)
+        .header("cache-control", "max-age=60")
+        .header("etag", "W/\"w1\"")
+        .header("last-modified", lm)
+
+    // Trigger 1: POST policy method
+    let p_post: CachePolicy = CachePolicy.new(Request.new(.Post, "/p"), res, T0)
+    let r1: Request = p_post.revalidation_headers(Request.new(.Post, "/p"))
+    assert !r1.headers.contains("if-none-match")
+    assert !r1.headers.contains("if-modified-since")
+
+    // Trigger 2: Accept-Ranges in incoming request
+    let p_get: CachePolicy = CachePolicy.new(get_req("/g"), res, T0)
+    let r2: Request = p_get.revalidation_headers(get_req("/g").header("accept-ranges", "bytes"))
+    assert !r2.headers.contains("if-none-match")
+    assert !r2.headers.contains("if-modified-since")
+
+    // Trigger 3: If-Unmodified-Since in incoming request (keeps strong client ETag, drops weak)
+    let r3: Request = p_get.revalidation_headers(
+        get_req("/g")
+            .header("if-unmodified-since", lm)
+            .header("if-none-match", "\"strong-1\""),
+    )
+    assert r3.headers.get("if-none-match") == .Some("\"strong-1\"")
+    assert !r3.headers.contains("if-modified-since")
+}
+
+test "policy_revalidation_preserves_existing_if_modified_since" {
+    let stored_lm: str = "Wed, 21 Oct 2015 07:28:00 GMT"
+    let client_ims: str = "Thu, 22 Oct 2015 07:28:00 GMT"
+    let p: CachePolicy = CachePolicy.new(
+        get_req("/ims"),
+        Response.new(200u16).header("cache-control", "max-age=10").header("last-modified", stored_lm),
+        T0,
+    )
+    let r: Request = p.revalidation_headers(get_req("/ims").header("if-modified-since", client_ims))
+    assert r.headers.get("if-modified-since") == .Some(client_ims)
+}
+
+test "policy_non_matching_request_passthrough_preserves_headers" {
+    let p: CachePolicy = CachePolicy.new(
+        get_req("/a"),
+        Response.new(200u16).header("cache-control", "max-age=60").header("etag", "\"e1\""),
+        T0,
+    )
+    let other: Request = get_req("/b").header("connection", "keep-alive").header("if-range", "\"r\"")
+    match p.before_request(other, T0 + 1u64) {
+        .Stale { request, matches } => {
+            assert !matches
+            // Passthrough preserves caller headers unmodified (does not call revalidation_headers)
+            assert request.headers.contains("connection")
+            assert request.headers.contains("if-range")
+            assert !request.headers.contains("if-none-match")
+        },
+        .Fresh(_) => assert false,
+    }
+}
+
+test "policy_after_response_304_updates_expires_and_resets_age" {
+    let t1: u64 = T0 + 200u64
+    let res1: Response = Response.new(200u16)
+        .header("date", format_imf_fixdate(T0.to_i64()) ?? "")
+        .header("expires", format_imf_fixdate((T0 + 60u64).to_i64()) ?? "")
+        .header("etag", "\"e1\"")
+        .header("age", "30")
+    let p1: CachePolicy = CachePolicy.new(get_req("/exp"), res1, T0)
+    assert p1.is_stale(t1)
+
+    let res304: Response = Response.new(304u16)
+        .header("date", format_imf_fixdate(t1.to_i64()) ?? "")
+        .header("expires", format_imf_fixdate((t1 + 500u64).to_i64()) ?? "")
+        .header("etag", "\"e1\"")
+        .header("age", "0")
+    match p1.after_response(get_req("/exp"), res304, t1) {
+        .NotModified { policy, response } => {
+            assert response.status == 200u16
+            assert policy.max_age() == 500u64
+            assert policy.age(t1) == 0u64
+            assert policy.time_to_live(t1 + 50u64) == 450u64
+            assert !policy.is_stale(t1 + 50u64)
+        },
+        .Modified { .. } => assert false,
+    }
+}
+
+test "policy_after_response_304_preserves_all_four_excluded_headers" {
+    let res1: Response = Response.new(200u16)
+        .header("etag", "\"k\"")
+        .header("content-length", "1024")
+        .header("content-encoding", "br")
+        .header("content-range", "bytes 0-1023/2048")
+        .header("x-meta", "old")
+    let p1: CachePolicy = CachePolicy.new(get_req("/bin"), res1, T0)
+    let res304: Response = Response.new(304u16)
+        .header("etag", "\"k\"")
+        .header("content-length", "0")
+        .header("content-encoding", "gzip")
+        .header("content-range", "bytes 0-0/1")
+        .header("x-meta", "new")
+    let rv: RevalidatedPolicy = p1.revalidated_policy(get_req("/bin"), res304, T0 + 10u64)
+    assert rv.matches
+    assert rv.response.headers.get("content-length") == .Some("1024")
+    assert rv.response.headers.get("content-encoding") == .Some("br")
+    assert rv.response.headers.get("content-range") == .Some("bytes 0-1023/2048")
+    assert rv.response.headers.get("x-meta") == .Some("new")
+}
+
+test "policy_ignore_cargo_cult_requires_both_pre_and_post_check" {
+    let opts: CacheOptions = CacheOptions { ignore_cargo_cult: true, ..CacheOptions.default() }
+    let only_pre: Response = Response.new(200u16)
+        .header("cache-control", "no-store, pre-check=0")
+    assert !CachePolicy.new_options(get_req("/c"), only_pre, T0, opts).is_storable()
+
+    let only_post: Response = Response.new(200u16)
+        .header("cache-control", "no-store, post-check=0")
+    assert !CachePolicy.new_options(get_req("/c"), only_post, T0, opts).is_storable()
+}

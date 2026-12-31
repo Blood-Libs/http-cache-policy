@@ -1,0 +1,1996 @@
+/// RFC 9111 / RFC 7234 HTTP caching semantics engine with full parity against
+/// Rust `http-cache-semantics 3.0.0`.
+///
+/// Provides two APIs backed by the exact same core policy rules (`PolicyCore`):
+/// 1. Ergonomic owned [[CachePolicy]] (`new_options`, `new`, `is_storable`,
+///    `age`, `max_age`, `time_to_live`, `is_stale`, `before_request`,
+///    `revalidation_headers`, `revalidated_policy`, `after_response`,
+///    `response_headers`, `vary_matches`).
+/// 2. Zero-allocation [[PolicyView]] (`@derive(Copy, Eq, Show)`) proven under
+///    `@budget(max_heap_allocs: 0)` for high-throughput proxies, CDNs, and
+///    freestanding WASM32 workloads.
+namespace http_cache_policy
+
+// ---------------------------------------------------------------------------
+// Constants & Configuration (`CacheOptions`)
+// ---------------------------------------------------------------------------
+
+/// Default `immutable` minimum TTL: 24 hours (`86_400` seconds).
+pub const DEFAULT_IMMUTABLE_MIN_TTL_SECS: u64 = 86_400u64
+
+/// One day in seconds (`86_400`), used for RFC 7234 §5.5.4 `Warning: 113`.
+pub const ONE_DAY_SECS: u64 = 86_400u64
+
+/// RFC 7234 §5.5.4 heuristic expiration warning value.
+pub const WARNING_113_HEURISTIC: str = "113 - \"rfc7234 5.5.4\""
+
+priv const PF_HAS_REQ_AUTH: u16 = 1u16 << 0u16
+priv const PF_HAS_RES_SET_COOKIE: u16 = 1u16 << 1u16
+priv const PF_HAS_RES_VARY_STAR: u16 = 1u16 << 2u16
+priv const PF_HAS_RES_VARY: u16 = 1u16 << 3u16
+priv const PF_CARGO_CULT_STRIPPED: u16 = 1u16 << 4u16
+priv const PF_HAS_RES_ETAG: u16 = 1u16 << 5u16
+priv const PF_HAS_RES_LAST_MODIFIED: u16 = 1u16 << 6u16
+
+/// Configuration options controlling cache semantics.
+/// Mirrors `http_cache_semantics::CacheOptions` field-for-field.
+@derive(Copy, Eq, Show)
+pub struct CacheOptions {
+    /// If `true` (default), evaluate as a shared cache (`private` is not
+    /// storable, `s-maxage` and `proxy-revalidate` apply, `Authorization`
+    /// requires explicit opt-in, `Set-Cookie` zeroes heuristic/max-age unless
+    /// `public` or `immutable`). If `false`, evaluate as a private browser cache.
+    pub shared: bool
+    /// Fraction of `(Date - Last-Modified)` used as heuristic freshness lifetime
+    /// when no explicit expiration is present (default `0.1f32` = 10%).
+    pub cache_heuristic: f32
+    /// Minimum TTL assumed for responses with `Cache-Control: immutable` when no
+    /// explicit `max-age` / `s-maxage` is set (default `86_400` s = 24 hours).
+    pub immutable_min_time_to_live_secs: u64
+    /// If `true`, ignore PHP / StackOverflow cargo-cult anti-cache directives
+    /// (`no-cache`, `no-store`, `must-revalidate`, `Expires`, `Pragma`) when
+    /// both `pre-check` and `post-check` appear in response `Cache-Control`.
+    pub ignore_cargo_cult: bool
+}
+
+/// Default [[CacheOptions]] (`shared: true`, `cache_heuristic: 0.1f32`,
+/// `immutable_min_time_to_live_secs: 86_400`, `ignore_cargo_cult: false`).
+@inline(always)
+pub fn CacheOptions.default() -> CacheOptions {
+    CacheOptions {
+        shared: true,
+        cache_heuristic: 0.1f32,
+        immutable_min_time_to_live_secs: DEFAULT_IMMUTABLE_MIN_TTL_SECS,
+        ignore_cargo_cult: false,
+    }
+}
+
+/// Convenience preset for a private single-user browser cache (`shared: false`).
+@inline(always)
+pub fn CacheOptions.private_cache() -> CacheOptions {
+    CacheOptions { shared: false, ..CacheOptions.default() }
+}
+
+/// Parsed state of a single HTTP date header (`Expires` or `Last-Modified`).
+@derive(Copy, Eq, Show)
+pub enum ParsedHeaderDate {
+    Absent
+    Invalid
+    Valid(u64)
+}
+
+// ---------------------------------------------------------------------------
+// Shared Zero-Allocation Core Engine (`PolicyCore`)
+// ---------------------------------------------------------------------------
+
+/// Precomputed scalar state shared by both owned [[CachePolicy]] and zero-alloc
+/// [[PolicyView]]. All freshness, staleness, and cacheability queries run in
+/// `O(1)` time with zero heap allocations.
+@derive(Eq, Show)
+pub struct PolicyCore {
+    pub status: u16
+    pub method: Method
+    pub opts: CacheOptions
+    pub res_cc: CacheControl
+    pub req_cc: CacheControl
+    pub response_time: u64
+    pub age_header: u64
+    pub server_date: u64
+    pub expires: ParsedHeaderDate
+    pub last_modified: ParsedHeaderDate
+    pub flags: u16
+}
+
+@inline(always)
+pub fn PolicyCore.has_explicit_expiration(c: PolicyCore) -> bool {
+    (c.opts.shared && c.res_cc.s_maxage.is_present())
+        || c.res_cc.max_age.is_present()
+        || !(c.expires is .Absent)
+}
+
+@inline(always)
+priv fn allows_storing_authenticated(c: PolicyCore) -> bool {
+    c.res_cc.must_revalidate() || c.res_cc.public() || c.res_cc.s_maxage.is_present()
+}
+
+/// RFC 9111 §3 / `http-cache-semantics 3.0.0` storability predicate.
+@inline
+pub fn PolicyCore.is_storable(c: PolicyCore) -> bool {
+    !c.req_cc.no_store()
+        && (c.method == .Get
+            || c.method == .Head
+            || (c.method == .Post && c.has_explicit_expiration()))
+        && is_status_understood(c.status)
+        && !c.res_cc.no_store()
+        && (!c.opts.shared || !c.res_cc.private())
+        && (!c.opts.shared
+            || ((c.flags & PF_HAS_REQ_AUTH) == 0u16)
+            || allows_storing_authenticated(c))
+        && (!(c.expires is .Absent)
+            || c.res_cc.max_age.is_present()
+            || (c.opts.shared && c.res_cc.s_maxage.is_present())
+            || c.res_cc.public()
+            || is_status_cacheable_by_default(c.status))
+}
+
+/// Current response age in seconds (`Age` header + resident time since
+/// `response_time`), saturating on `u64` overflow.
+@inline(always)
+pub fn PolicyCore.age(c: PolicyCore, now: u64) -> u64 {
+    let resident: u64 = if now >= c.response_time { now - c.response_time } else { 0u64 }
+    if std.u64.MAX - c.age_header < resident {
+        std.u64.MAX
+    } else {
+        c.age_header + resident
+    }
+}
+
+/// Applicable freshness lifetime (`max-age`, `s-maxage`, `Expires`,
+/// `Last-Modified` heuristic, or `immutable` minimum TTL) in seconds.
+pub fn PolicyCore.max_age(c: PolicyCore) -> u64 {
+    if !c.is_storable() || c.res_cc.no_cache() {
+        return 0u64
+    }
+    if c.opts.shared
+        && ((c.flags & PF_HAS_RES_SET_COOKIE) != 0u16)
+        && !c.res_cc.public()
+        && !c.res_cc.immutable()
+    {
+        return 0u64
+    }
+    if (c.flags & PF_HAS_RES_VARY_STAR) != 0u16 {
+        return 0u64
+    }
+    if c.opts.shared {
+        if c.res_cc.proxy_revalidate() {
+            return 0u64
+        }
+        match c.res_cc.s_maxage {
+            .Seconds(s) => return s,
+            .Invalid => return 0u64,
+            .Absent | .NoValue => (),
+        }
+    }
+    match c.res_cc.max_age {
+        .Seconds(s) => return s,
+        .Invalid => return 0u64,
+        .Absent | .NoValue => (),
+    }
+
+    let default_min_ttl: u64 = if c.res_cc.immutable() {
+        c.opts.immutable_min_time_to_live_secs
+    } else {
+        0u64
+    }
+
+    match c.expires {
+        .Invalid => return 0u64,
+        .Valid(exp_secs) => {
+            let delta: u64 = if exp_secs >= c.server_date {
+                exp_secs - c.server_date
+            } else {
+                0u64
+            }
+            return if default_min_ttl > delta { default_min_ttl } else { delta }
+        },
+        .Absent => (),
+    }
+
+    if c.last_modified is .Valid(lm_secs) {
+        if c.server_date >= lm_secs {
+            let diff: u64 = c.server_date - lm_secs
+            let h: f64 = c.opts.cache_heuristic.to_f64()
+            if h > 0.0 {
+                let secs_f: f64 = diff.to_f64() * h
+                let secs_u: u64 = if secs_f >= 18446744073709551616.0 {
+                    std.u64.MAX
+                } else {
+                    secs_f.to_u64()
+                }
+                return if default_min_ttl > secs_u { default_min_ttl } else { secs_u }
+            }
+        }
+    }
+
+    default_min_ttl
+}
+
+/// Remaining seconds until the cached response becomes stale (`max_age - age`,
+/// saturating at `0`).
+@inline(always)
+pub fn PolicyCore.time_to_live(c: PolicyCore, now: u64) -> u64 {
+    let ma: u64 = c.max_age()
+    let a: u64 = c.age(now)
+    if ma > a { ma - a } else { 0u64 }
+}
+
+/// Return `true` when the response is stale at timestamp `now` (`max_age <= age`).
+@inline(always)
+pub fn PolicyCore.is_stale(c: PolicyCore, now: u64) -> bool {
+    c.max_age() <= c.age(now)
+}
+
+/// Return `true` when RFC 7234 §5.5.4 `Warning: 113` should be appended.
+@inline(always)
+pub fn PolicyCore.needs_warning_113(c: PolicyCore, now: u64) -> bool {
+    c.age(now) > ONE_DAY_SECS && !c.has_explicit_expiration() && c.max_age() > ONE_DAY_SECS
+}
+
+/// Evaluate whether an incoming request with parsed `incoming_req_cc` and
+/// `incoming_pragma_no_cache` can be satisfied without origin revalidation.
+pub fn PolicyCore.satisfies_without_revalidation(
+    c: PolicyCore,
+    incoming_req_cc: CacheControl,
+    incoming_pragma_no_cache: bool,
+    now: u64,
+) -> bool {
+    if incoming_req_cc.no_cache() || incoming_pragma_no_cache {
+        return false
+    }
+    let a: u64 = c.age(now)
+    if incoming_req_cc.max_age is .Seconds(req_ma) {
+        if a > req_ma {
+            return false
+        }
+    }
+    let ma: u64 = c.max_age()
+    let ttl: u64 = if ma > a { ma - a } else { 0u64 }
+    if incoming_req_cc.min_fresh is .Seconds(req_mf) {
+        if ttl < req_mf {
+            return false
+        }
+    }
+    if ma <= a {
+        if c.res_cc.must_revalidate() {
+            return false
+        }
+        match incoming_req_cc.max_stale {
+            .Absent => return false,
+            .NoValue | .Invalid => (),
+            .Seconds(ms) => {
+                if !(ms > a - ma) {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Internal Parsing & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_header_date_clamped(raw: [u8]) -> ParsedHeaderDate {
+    match parse_http_date(raw) {
+        .Some(ts) => .Valid(if ts < 0i64 { 0u64 } else { ts.to_u64() }),
+        .None => .Invalid,
+    }
+}
+
+priv fn parse_server_date_or_default(raw: [u8], fallback: u64) -> u64 {
+    match parse_http_date(raw) {
+        .Some(ts) => if ts >= 0i64 { ts.to_u64() } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn format_u64_into(v: u64, mut dst: [u8]) -> Option<u64> {
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    if cur == 0u64 {
+        tmp[0u64] = 0x30u8
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            tmp[len] = (0x30u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            len += 1u64
+        }
+    }
+    if len > dst.len() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < len {
+        dst[i] = tmp[len - 1u64 - i]
+        i += 1u64
+    }
+    .Some(len)
+}
+
+priv fn u64_to_str(v: u64) -> str {
+    let buf: [u8; 20] = [0u8; 20]
+    let n: u64 = format_u64_into(v, mut buf) ?? 1u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[0u64..n])
+    out.into_str_lossy()
+}
+
+/// Evaluate RFC 9111 / `http-cache-semantics 3.0.0` 304 validator matching.
+priv fn check_304_validators(
+    response_status: u16,
+    old_etag: Option<[u8]>,
+    old_lm: Option<[u8]>,
+    new_etag: Option<[u8]>,
+    new_lm: Option<[u8]>,
+) -> bool {
+    if response_status != 304u16 {
+        return false
+    }
+    if new_etag is .Some(ne_raw) {
+        let (ns, ne) = trim_ascii_bounds(ne_raw)
+        let nt: [u8] = ne_raw[ns..ne]
+        if !(nt.len() >= 2u64 && nt[0u64] == 0x57u8 && nt[1u64] == 0x2Fu8) {
+            return match old_etag {
+                .Some(oe_raw) => {
+                    let (os, oe) = trim_ascii_bounds(oe_raw)
+                    std.bytes.eq(strip_weak_prefix(oe_raw[os..oe]), nt)
+                },
+                .None => false,
+            }
+        }
+        if old_etag is .Some(oe_raw) {
+            let (os, oe) = trim_ascii_bounds(oe_raw)
+            return std.bytes.eq(strip_weak_prefix(oe_raw[os..oe]), strip_weak_prefix(nt))
+        }
+    }
+    if old_lm is .Some(olm_raw) {
+        let (os, oe) = trim_ascii_bounds(olm_raw)
+        return match new_lm {
+            .Some(nlm_raw) => {
+                let (ns, ne) = trim_ascii_bounds(nlm_raw)
+                std.bytes.eq(olm_raw[os..oe], nlm_raw[ns..ne])
+            },
+            .None => false,
+        }
+    }
+    (old_etag is .None) && (new_etag is .None) && (old_lm is .None) && (new_lm is .None)
+}
+
+// ---------------------------------------------------------------------------
+// Owned High-Level API (`CachePolicy`, `BeforeRequest`, `AfterResponse`, `RevalidatedPolicy`)
+// ---------------------------------------------------------------------------
+
+/// Decision returned by [[CachePolicy.before_request]].
+@derive(Eq, Show)
+pub enum BeforeRequest {
+    /// Cached response is fresh and satisfies the incoming request without
+    /// contacting the origin server. Contains updated response headers (`Age`,
+    /// `Date`, optional `Warning: 113`, hop-by-hop headers removed).
+    Fresh(Response)
+    /// Cached response cannot be served directly. Send `request` to the origin
+    /// (with conditional revalidation headers attached when applicable).
+    /// `matches` is `false` if the incoming request targets a different resource.
+    Stale {
+        request: Request
+        matches: bool
+    }
+}
+
+/// Convenience predicate returning `true` when `br` is `.Fresh(_)`.
+pub fn BeforeRequest.satisfies_without_revalidation(br: BeforeRequest) -> bool {
+    br is .Fresh(_)
+}
+
+/// Outcome returned by [[CachePolicy.after_response]].
+@derive(Eq, Show)
+pub enum AfterResponse {
+    /// Origin confirmed `304 Not Modified` matching the stored validator: reuse
+    /// the cached body with the merged `response` headers and updated `policy`.
+    NotModified {
+        policy: CachePolicy
+        response: Response
+    }
+    /// Representation changed (or non-304 response): replace the cached body
+    /// with the new response and `policy`.
+    Modified {
+        policy: CachePolicy
+        response: Response
+    }
+}
+
+/// Structured result returned by [[CachePolicy.revalidated_policy]].
+@derive(Eq, Show)
+pub struct RevalidatedPolicy {
+    pub policy: CachePolicy
+    pub matches: bool
+    pub response: Response
+}
+
+/// Owned RFC 9111 / `http-cache-semantics 3.0.0` HTTP cache policy.
+@derive(Eq, Show)
+pub struct CachePolicy {
+    pub req: Request
+    pub res: Response
+    pub core: PolicyCore
+}
+
+priv fn build_core_from_owned(
+    req: Request,
+    mut res: Response,
+    response_time: u64,
+    opts: CacheOptions,
+) -> PolicyCore {
+    let req_cc_p: CacheControlParser = CacheControlParser.new()
+    let res_cc_p: CacheControlParser = CacheControlParser.new()
+
+    let flags: u16 = 0u16
+    let rn: u64 = req.headers.entries.len()
+    let ri: u64 = 0u64
+    while ri < rn {
+        let name: [u8] = req.headers.entries[ri].name
+        if header_eq_lower(name, "cache-control") {
+            req_cc_p.feed(req.headers.entries[ri].value)
+        } else if header_eq_lower(name, "authorization") {
+            flags = flags | PF_HAS_REQ_AUTH
+        }
+        ri += 1u64
+    }
+    let req_cc: CacheControl = req_cc_p.finish()
+
+    let has_res_cc: bool = false
+    let res_pragma_nc: bool = false
+    let saw_pragma: bool = false
+    let saw_age: bool = false
+    let saw_date: bool = false
+    let saw_expires: bool = false
+    let saw_lm: bool = false
+    let saw_vary_first: bool = false
+
+    let age_header: u64 = 0u64
+    let server_date: u64 = response_time
+    let expires: ParsedHeaderDate = .Absent
+    let last_modified: ParsedHeaderDate = .Absent
+
+    let sn: u64 = res.headers.entries.len()
+    let si: u64 = 0u64
+    while si < sn {
+        let name: [u8] = res.headers.entries[si].name
+        let val: [u8] = res.headers.entries[si].value
+        if header_eq_lower(name, "cache-control") {
+            has_res_cc = true
+            res_cc_p.feed(val)
+        } else if header_eq_lower(name, "set-cookie") {
+            flags = flags | PF_HAS_RES_SET_COOKIE
+        } else if header_eq_lower(name, "vary") {
+            flags = flags | PF_HAS_RES_VARY
+            if !saw_vary_first {
+                saw_vary_first = true
+                if vary_is_star(val) {
+                    flags = flags | PF_HAS_RES_VARY_STAR
+                }
+            }
+        } else if header_eq_lower(name, "age") {
+            if !saw_age {
+                saw_age = true
+                age_header = parse_delta_seconds(val) ?? 0u64
+            }
+        } else if header_eq_lower(name, "date") {
+            if !saw_date {
+                saw_date = true
+                server_date = parse_server_date_or_default(val, response_time)
+            }
+        } else if header_eq_lower(name, "expires") {
+            if !saw_expires {
+                saw_expires = true
+                expires = parse_header_date_clamped(val)
+            }
+        } else if header_eq_lower(name, "last-modified") {
+            flags = flags | PF_HAS_RES_LAST_MODIFIED
+            if !saw_lm {
+                saw_lm = true
+                last_modified = parse_header_date_clamped(val)
+            }
+        } else if header_eq_lower(name, "pragma") {
+            if !saw_pragma {
+                saw_pragma = true
+                res_pragma_nc = pragma_has_no_cache(val)
+            }
+        } else if header_eq_lower(name, "etag") {
+            flags = flags | PF_HAS_RES_ETAG
+        }
+        si += 1u64
+    }
+
+    let res_cc: CacheControl = res_cc_p.finish()
+
+    if opts.ignore_cargo_cult && res_cc.pre_check() && res_cc.post_check() {
+        res_cc = res_cc.strip_cargo_cult()
+        flags = flags | PF_CARGO_CULT_STRIPPED
+        expires = .Absent
+        res.headers.set("cache-control", format_cache_control(res_cc))
+        res.headers.remove("expires")
+        res.headers.remove("pragma")
+    } else if !has_res_cc && res_pragma_nc {
+        res_cc = res_cc.with_no_cache()
+    }
+
+    PolicyCore {
+        status: res.status,
+        method: req.method,
+        opts: opts,
+        res_cc: res_cc,
+        req_cc: req_cc,
+        response_time: response_time,
+        age_header: age_header,
+        server_date: server_date,
+        expires: expires,
+        last_modified: last_modified,
+        flags: flags,
+    }
+}
+
+/// Create a [[CachePolicy]] with explicit `response_time` (Unix seconds) and `opts`.
+pub fn CachePolicy.new_options(
+    req: Request,
+    res: Response,
+    response_time: u64,
+    opts: CacheOptions,
+) -> CachePolicy {
+    let norm_res: Response = res.duplicate()
+    let core: PolicyCore = build_core_from_owned(req, mut norm_res, response_time, opts)
+    CachePolicy { req: req.duplicate(), res: norm_res, core: core }
+}
+
+/// Create a [[CachePolicy]] with default [[CacheOptions]] and explicit
+/// `response_time` (Unix seconds, deterministic with `caps: []`).
+pub fn CachePolicy.new(req: Request, res: Response, response_time: u64) -> CachePolicy {
+    CachePolicy.new_options(req, res, response_time, CacheOptions.default())
+}
+
+@inline(always)
+pub fn CachePolicy.is_storable(p: CachePolicy) -> bool { p.core.is_storable() }
+@inline(always)
+pub fn CachePolicy.has_explicit_expiration(p: CachePolicy) -> bool { p.core.has_explicit_expiration() }
+@inline(always)
+pub fn CachePolicy.age(p: CachePolicy, now: u64) -> u64 { p.core.age(now) }
+@inline(always)
+pub fn CachePolicy.max_age(p: CachePolicy) -> u64 { p.core.max_age() }
+@inline(always)
+pub fn CachePolicy.time_to_live(p: CachePolicy, now: u64) -> u64 { p.core.time_to_live(now) }
+@inline(always)
+pub fn CachePolicy.is_stale(p: CachePolicy, now: u64) -> bool { p.core.is_stale(now) }
+@inline(always)
+pub fn CachePolicy.options(p: CachePolicy) -> CacheOptions { p.core.opts }
+@inline(always)
+pub fn CachePolicy.response_time(p: CachePolicy) -> u64 { p.core.response_time }
+@inline(always)
+pub fn CachePolicy.request_cache_control(p: CachePolicy) -> CacheControl { p.core.req_cc.duplicate() }
+@inline(always)
+pub fn CachePolicy.response_cache_control(p: CachePolicy) -> CacheControl { p.core.res_cc.duplicate() }
+
+/// Return `true` when all headers nominated by the stored response's `Vary`
+/// header match between `p.req` and `req`. `Vary: *` always returns `false`.
+pub fn CachePolicy.vary_matches(p: CachePolicy, req: Request) -> bool {
+    if (p.core.flags & PF_HAS_RES_VARY) == 0u16 {
+        return true
+    }
+    let n: u64 = p.res.headers.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if header_eq_lower(p.res.headers.entries[i].name, "vary") {
+            let val: [u8] = p.res.headers.entries[i].value
+            let vlen: u64 = val.len()
+            let pos: u64 = 0u64
+            while pos <= vlen {
+                let start: u64 = pos
+                while pos < vlen && val[pos] != 0x2Cu8 {
+                    pos += 1u64
+                }
+                let (ts, te) = trim_ascii_bounds(val[start..pos])
+                let tok: [u8] = val[start + ts..start + te]
+                if tok.len() == 1u64 && tok[0u64] == 0x2Au8 {
+                    return false
+                }
+                if tok.len() > 0u64 {
+                    let a: Option<str> = req.headers.get(tok)
+                    let b: Option<str> = p.req.headers.get(tok)
+                    if a != b {
+                        return false
+                    }
+                }
+                if pos == vlen {
+                    break
+                }
+                pos += 1u64
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn owned_request_matches(p: CachePolicy, req: Request) -> (bool, bool) {
+    let same_uri: bool = std.bytes.eq(req.uri, p.req.uri)
+    let same_host: bool = p.req.headers.get("host") == req.headers.get("host")
+    let matches: bool = same_uri && same_host && p.vary_matches(req)
+    let exact: bool = matches && p.core.method == req.method
+    (exact, exact || req.method == .Head)
+}
+
+priv fn owned_copy_without_hop_by_hop(in_h: Headers) -> Headers {
+    let n: u64 = in_h.entries.len()
+    let out: Headers = Headers.with_capacity(n + 2u64)
+
+    let i: u64 = 0u64
+    while i < n {
+        let e: Header = in_h.entries[i]
+        if !is_hop_by_hop_header(e.name) {
+            out.set(e.name, e.value)
+        }
+        i += 1u64
+    }
+
+    // Strip headers nominated by `Connection`
+    let ci: u64 = 0u64
+    while ci < n {
+        if header_eq_lower(in_h.entries[ci].name, "connection") {
+            let val: [u8] = in_h.entries[ci].value
+            let vlen: u64 = val.len()
+            let pos: u64 = 0u64
+            while pos < vlen {
+                let start: u64 = pos
+                while pos < vlen && val[pos] != 0x2Cu8 {
+                    pos += 1u64
+                }
+                let (ts, te) = trim_ascii_bounds(val[start..pos])
+                if te > ts {
+                    out.remove(val[start + ts..start + te])
+                }
+                if pos < vlen {
+                    pos += 1u64
+                }
+            }
+        }
+        ci += 1u64
+    }
+
+    // Filter out 1xx `Warning` entries
+    let warn_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wi: u64 = 0u64
+    while wi < n {
+        if header_eq_lower(in_h.entries[wi].name, "warning") {
+            let val: [u8] = in_h.entries[wi].value
+            let vlen: u64 = val.len()
+            let pos: u64 = 0u64
+            while pos < vlen {
+                let start: u64 = pos
+                while pos < vlen && val[pos] != 0x2Cu8 {
+                    pos += 1u64
+                }
+                let (ts, te) = trim_ascii_bounds(val[start..pos])
+                let item: [u8] = val[start + ts..start + te]
+                if item.len() > 0u64 && !warning_starts_with_1(item) {
+                    if warn_buf.len() > 0u64 {
+                        warn_buf.push_str(", ")
+                    }
+                    warn_buf.push_bytes(item)
+                }
+                if pos < vlen {
+                    pos += 1u64
+                }
+            }
+        }
+        wi += 1u64
+    }
+    if warn_buf.len() == 0u64 {
+        out.remove("warning")
+    } else {
+        out.set("warning", warn_buf.into_str_lossy())
+    }
+
+    out
+}
+
+/// Filter hop-by-hop headers, strip 1xx warnings, optionally append `Warning: 113`,
+/// and update `Age` and `Date` for serving a cached response at `now`.
+pub fn CachePolicy.response_headers(p: CachePolicy, now: u64) -> Response {
+    let headers: Headers = owned_copy_without_hop_by_hop(p.res.headers)
+    if p.core.needs_warning_113(now) {
+        headers.append("warning", WARNING_113_HEURISTIC)
+    }
+    headers.set("age", u64_to_str(p.core.age(now)))
+    let date_str: str = format_imf_fixdate(now.to_i64()) ?? "Thu, 01 Jan 1970 00:00:00 GMT"
+    headers.set("date", date_str)
+    Response { status: p.core.status, headers: headers }
+}
+
+/// Construct conditional revalidation request headers (`If-None-Match`,
+/// `If-Modified-Since`, hop-by-hop and weak-validator filtering) for origin
+/// revalidation of `incoming_req`.
+pub fn CachePolicy.revalidation_headers(p: CachePolicy, incoming_req: Request) -> Request {
+    let headers: Headers = owned_copy_without_hop_by_hop(incoming_req.headers)
+    headers.remove("if-range")
+
+    if !p.core.is_storable() {
+        headers.remove("if-none-match")
+        headers.remove("if-modified-since")
+        return Request { method: p.core.method, uri: p.req.uri.clone(), headers: headers }
+    }
+
+    if p.res.headers.get("etag") is .Some(etag) {
+        let inm: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = headers.entries.len()
+        let i: u64 = 0u64
+        while i < n {
+            if header_eq_lower(headers.entries[i].name, "if-none-match") {
+                let val: [u8] = headers.entries[i].value
+                let vlen: u64 = val.len()
+                let pos: u64 = 0u64
+                while pos < vlen {
+                    let start: u64 = pos
+                    while pos < vlen && val[pos] != 0x2Cu8 {
+                        pos += 1u64
+                    }
+                    let (ts, te) = trim_ascii_bounds(val[start..pos])
+                    if inm.len() > 0u64 {
+                        inm.push_str(", ")
+                    }
+                    inm.push_bytes(val[start + ts..start + te])
+                    if pos < vlen {
+                        pos += 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if inm.len() > 0u64 {
+            inm.push_str(", ")
+        }
+        inm.push_str(etag)
+        headers.set("if-none-match", inm.into_str_lossy())
+    }
+
+    let forbids_weak: bool = p.core.method != .Get
+        || headers.contains("accept-ranges")
+        || headers.contains("if-match")
+        || headers.contains("if-unmodified-since")
+
+    if forbids_weak {
+        headers.remove("if-modified-since")
+        let strong: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = headers.entries.len()
+        let i: u64 = 0u64
+        while i < n {
+            if header_eq_lower(headers.entries[i].name, "if-none-match") {
+                let val: [u8] = headers.entries[i].value
+                let vlen: u64 = val.len()
+                let pos: u64 = 0u64
+                while pos < vlen {
+                    let start: u64 = pos
+                    while pos < vlen && val[pos] != 0x2Cu8 {
+                        pos += 1u64
+                    }
+                    let (ts, te) = trim_ascii_bounds(val[start..pos])
+                    let item: [u8] = val[start + ts..start + te]
+                    if item.len() > 0u64 && !is_weak_etag(item) {
+                        if strong.len() > 0u64 {
+                            strong.push_str(", ")
+                        }
+                        strong.push_bytes(item)
+                    }
+                    if pos < vlen {
+                        pos += 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if strong.len() == 0u64 {
+            headers.remove("if-none-match")
+        } else {
+            headers.set("if-none-match", strong.into_str_lossy())
+        }
+    } else if !headers.contains("if-modified-since") {
+        if p.res.headers.get("last-modified") is .Some(lm) {
+            headers.set("if-modified-since", lm)
+        }
+    }
+
+    Request { method: p.core.method, uri: p.req.uri.clone(), headers: headers }
+}
+
+/// Evaluate whether `req` at `now` can be satisfied directly from cache (`.Fresh`)
+/// or must be sent to origin (`.Stale`).
+pub fn CachePolicy.before_request(p: CachePolicy, req: Request, now: u64) -> BeforeRequest {
+    let (matches, may_revalidate) = owned_request_matches(p, req)
+
+    if matches {
+        let req_cc_p: CacheControlParser = CacheControlParser.new()
+        let pragma_nc: bool = false
+        let saw_pragma: bool = false
+        let n: u64 = req.headers.entries.len()
+        let i: u64 = 0u64
+        while i < n {
+            if header_eq_lower(req.headers.entries[i].name, "cache-control") {
+                req_cc_p.feed(req.headers.entries[i].value)
+            } else if !saw_pragma && header_eq_lower(req.headers.entries[i].name, "pragma") {
+                saw_pragma = true
+                pragma_nc = pragma_has_no_cache(req.headers.entries[i].value)
+            }
+            i += 1u64
+        }
+        if p.core.satisfies_without_revalidation(req_cc_p.finish(), pragma_nc, now) {
+            return .Fresh(p.response_headers(now))
+        }
+    }
+
+    if may_revalidate {
+        .Stale { request: p.revalidation_headers(req), matches: matches }
+    } else {
+        .Stale {
+            request: Request {
+                method: p.core.method,
+                uri: p.req.uri.clone(),
+                headers: req.headers.duplicate(),
+            },
+            matches: matches,
+        }
+    }
+}
+
+priv fn check_304_validators_str(
+    response_status: u16,
+    old_etag: Option<str>,
+    old_lm: Option<str>,
+    new_etag: Option<str>,
+    new_lm: Option<str>,
+) -> bool {
+    if response_status != 304u16 {
+        return false
+    }
+    if new_etag is .Some(ne_s) {
+        let ne_b: [u8] = ne_s
+        let (ns, ne) = trim_ascii_bounds(ne_b)
+        let nt: [u8] = ne_b[ns..ne]
+        if !(nt.len() >= 2u64 && nt[0u64] == 0x57u8 && nt[1u64] == 0x2Fu8) {
+            return match old_etag {
+                .Some(oe_s) => {
+                    let oe_b: [u8] = oe_s
+                    let (os, oe) = trim_ascii_bounds(oe_b)
+                    std.bytes.eq(strip_weak_prefix(oe_b[os..oe]), nt)
+                },
+                .None => false,
+            }
+        }
+        if old_etag is .Some(oe_s) {
+            let oe_b: [u8] = oe_s
+            let (os, oe) = trim_ascii_bounds(oe_b)
+            return std.bytes.eq(strip_weak_prefix(oe_b[os..oe]), strip_weak_prefix(nt))
+        }
+    }
+    if old_lm is .Some(olm_s) {
+        let olm_b: [u8] = olm_s
+        let (os, oe) = trim_ascii_bounds(olm_b)
+        return match new_lm {
+            .Some(nlm_s) => {
+                let nlm_b: [u8] = nlm_s
+                let (ns, ne) = trim_ascii_bounds(nlm_b)
+                std.bytes.eq(olm_b[os..oe], nlm_b[ns..ne])
+            },
+            .None => false,
+        }
+    }
+    (old_etag is .None) && (new_etag is .None) && (old_lm is .None) && (new_lm is .None)
+}
+
+/// Combine this policy with a revalidation response received at `response_time`,
+/// returning [[RevalidatedPolicy]] (`policy`, `matches`, and updated `response`).
+pub fn CachePolicy.revalidated_policy(
+    p: CachePolicy,
+    request: Request,
+    response: Response,
+    response_time: u64,
+) -> RevalidatedPolicy {
+    let old_etag_s: Option<str> = p.res.headers.get("etag")
+    let old_lm_s: Option<str> = p.res.headers.get("last-modified")
+    let new_etag_s: Option<str> = response.headers.get("etag")
+    let new_lm_s: Option<str> = response.headers.get("last-modified")
+
+    let matches: bool = check_304_validators_str(
+        response.status,
+        old_etag_s,
+        old_lm_s,
+        new_etag_s,
+        new_lm_s,
+    )
+
+    let merged_status: u16 = if matches { p.core.status } else { response.status }
+    let merged_headers: Headers = if matches {
+        let mh: Headers = Headers.with_capacity(p.res.headers.entries.len())
+        let n: u64 = p.res.headers.entries.len()
+        let i: u64 = 0u64
+        while i < n {
+            let hname: str = p.res.headers.entries[i].name.clone()
+            let old_val: str = p.res.headers.entries[i].value.clone()
+            if !is_excluded_from_revalidation_update(hname) {
+                if response.headers.get(hname) is .Some(nv) {
+                    mh.set(hname, nv)
+                    i += 1u64
+                    continue
+                }
+            }
+            mh.set(hname, old_val)
+            i += 1u64
+        }
+        mh
+    } else {
+        response.headers.duplicate()
+    }
+
+    let new_policy: CachePolicy = CachePolicy.new_options(
+        request,
+        Response { status: merged_status, headers: merged_headers },
+        response_time,
+        p.core.opts,
+    )
+    let new_resp: Response = new_policy.response_headers(response_time)
+    RevalidatedPolicy {
+        policy: new_policy,
+        matches: matches && response.status == 304u16,
+        response: new_resp,
+    }
+}
+
+/// Update the cache policy after an origin revalidation response (`NotModified`
+/// vs `Modified`, mirroring `http-cache-semantics 3.0.0`'s `after_response`).
+pub fn CachePolicy.after_response(
+    p: CachePolicy,
+    request: Request,
+    response: Response,
+    response_time: u64,
+) -> AfterResponse {
+    let rv: RevalidatedPolicy = p.revalidated_policy(request, response, response_time)
+    if rv.matches {
+        .NotModified { policy: rv.policy, response: rv.response }
+    } else {
+        .Modified { policy: rv.policy, response: rv.response }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Fast-Path Engine (`PolicyView`, `@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation classification of [[PolicyView.before_request_decision]].
+@derive(Copy, Eq, Show)
+pub enum BeforeRequestDecision {
+    Fresh
+    StaleRevalidate { matches: bool }
+    StalePassthrough { matches: bool }
+}
+
+/// Zero-allocation outcome of [[PolicyView.after_response_into]].
+@derive(Eq, Show)
+pub struct AfterResponseView {
+    pub not_modified: bool
+    pub status: u16
+    pub policy: PolicyView
+    pub headers: OutHeaders
+}
+
+/// Zero-allocation RFC 9111 cache policy referencing caller-owned flat byte
+/// buffers and `HeaderSpan` slices. Every method executes under
+/// `@budget(max_heap_allocs: 0)`.
+@derive(Eq, Show)
+pub struct PolicyView {
+    pub req: RequestView
+    pub res: ResponseView
+    pub core: PolicyCore
+}
+
+/// Construct a [[PolicyView]] in one single pass over `req` and `res` headers
+/// with **0 heap allocations**.
+pub fn PolicyView.new_options(
+    buf: [u8],
+    spans: [HeaderSpan],
+    req: RequestView,
+    res: ResponseView,
+    response_time: u64,
+    opts: CacheOptions,
+) -> PolicyView {
+    let req_cc_p: CacheControlParser = CacheControlParser.new()
+    let res_cc_p: CacheControlParser = CacheControlParser.new()
+    let flags: u16 = 0u16
+
+    let r_start: u64 = req.headers_start.to_u64()
+    let r_len: u64 = req.headers_len.to_u64()
+    let ri: u64 = 0u64
+    while ri < r_len {
+        let hs: HeaderSpan = spans[r_start + ri]
+        let name: [u8] = hs.name.slice(buf)
+        if header_eq_lower(name, "cache-control") {
+            req_cc_p.feed(hs.value.slice(buf))
+        } else if header_eq_lower(name, "authorization") {
+            flags = flags | PF_HAS_REQ_AUTH
+        }
+        ri += 1u64
+    }
+    let req_cc: CacheControl = req_cc_p.finish()
+
+    let has_res_cc: bool = false
+    let res_pragma_nc: bool = false
+    let saw_pragma: bool = false
+    let saw_age: bool = false
+    let saw_date: bool = false
+    let saw_expires: bool = false
+    let saw_lm: bool = false
+    let saw_vary_first: bool = false
+
+    let age_header: u64 = 0u64
+    let server_date: u64 = response_time
+    let expires: ParsedHeaderDate = .Absent
+    let last_modified: ParsedHeaderDate = .Absent
+
+    let s_start: u64 = res.headers_start.to_u64()
+    let s_len: u64 = res.headers_len.to_u64()
+    let si: u64 = 0u64
+    while si < s_len {
+        let hs: HeaderSpan = spans[s_start + si]
+        let name: [u8] = hs.name.slice(buf)
+        let val: [u8] = hs.value.slice(buf)
+        if header_eq_lower(name, "cache-control") {
+            has_res_cc = true
+            res_cc_p.feed(val)
+        } else if header_eq_lower(name, "set-cookie") {
+            flags = flags | PF_HAS_RES_SET_COOKIE
+        } else if header_eq_lower(name, "vary") {
+            flags = flags | PF_HAS_RES_VARY
+            if !saw_vary_first {
+                saw_vary_first = true
+                if vary_is_star(val) {
+                    flags = flags | PF_HAS_RES_VARY_STAR
+                }
+            }
+        } else if header_eq_lower(name, "age") {
+            if !saw_age {
+                saw_age = true
+                age_header = parse_delta_seconds(val) ?? 0u64
+            }
+        } else if header_eq_lower(name, "date") {
+            if !saw_date {
+                saw_date = true
+                server_date = parse_server_date_or_default(val, response_time)
+            }
+        } else if header_eq_lower(name, "expires") {
+            if !saw_expires {
+                saw_expires = true
+                expires = parse_header_date_clamped(val)
+            }
+        } else if header_eq_lower(name, "last-modified") {
+            flags = flags | PF_HAS_RES_LAST_MODIFIED
+            if !saw_lm {
+                saw_lm = true
+                last_modified = parse_header_date_clamped(val)
+            }
+        } else if header_eq_lower(name, "pragma") {
+            if !saw_pragma {
+                saw_pragma = true
+                res_pragma_nc = pragma_has_no_cache(val)
+            }
+        } else if header_eq_lower(name, "etag") {
+            flags = flags | PF_HAS_RES_ETAG
+        }
+        si += 1u64
+    }
+
+    let res_cc: CacheControl = res_cc_p.finish()
+    if opts.ignore_cargo_cult && res_cc.pre_check() && res_cc.post_check() {
+        res_cc = res_cc.strip_cargo_cult()
+        flags = flags | PF_CARGO_CULT_STRIPPED
+        expires = .Absent
+    } else if !has_res_cc && res_pragma_nc {
+        res_cc = res_cc.with_no_cache()
+    }
+
+    PolicyView {
+        req: req,
+        res: res,
+        core: PolicyCore {
+            status: res.status,
+            method: req.method,
+            opts: opts,
+            res_cc: res_cc,
+            req_cc: req_cc,
+            response_time: response_time,
+            age_header: age_header,
+            server_date: server_date,
+            expires: expires,
+            last_modified: last_modified,
+            flags: flags,
+        },
+    }
+}
+
+@inline(always)
+pub fn PolicyView.is_storable(p: PolicyView) -> bool { p.core.is_storable() }
+@inline(always)
+pub fn PolicyView.has_explicit_expiration(p: PolicyView) -> bool { p.core.has_explicit_expiration() }
+@inline(always)
+pub fn PolicyView.age(p: PolicyView, now: u64) -> u64 { p.core.age(now) }
+@inline(always)
+pub fn PolicyView.max_age(p: PolicyView) -> u64 { p.core.max_age() }
+@inline(always)
+pub fn PolicyView.time_to_live(p: PolicyView, now: u64) -> u64 { p.core.time_to_live(now) }
+@inline(always)
+pub fn PolicyView.is_stale(p: PolicyView, now: u64) -> bool { p.core.is_stale(now) }
+
+/// Zero-allocation `Vary` header check between stored `p` and incoming `req`.
+pub fn PolicyView.vary_matches(
+    p: PolicyView,
+    buf: [u8],
+    spans: [HeaderSpan],
+    req: RequestView,
+) -> bool {
+    if (p.core.flags & PF_HAS_RES_VARY) == 0u16 {
+        return true
+    }
+    let s_start: u64 = p.res.headers_start.to_u64()
+    let s_len: u64 = p.res.headers_len.to_u64()
+    let r1_start: u64 = p.req.headers_start.to_u64()
+    let r1_len: u64 = p.req.headers_len.to_u64()
+    let r2_start: u64 = req.headers_start.to_u64()
+    let r2_len: u64 = req.headers_len.to_u64()
+
+    let i: u64 = 0u64
+    while i < s_len {
+        let hs: HeaderSpan = spans[s_start + i]
+        if header_eq_lower(hs.name.slice(buf), "vary") {
+            let val: [u8] = hs.value.slice(buf)
+            let vlen: u64 = val.len()
+            let pos: u64 = 0u64
+            while pos <= vlen {
+                let start: u64 = pos
+                while pos < vlen && val[pos] != 0x2Cu8 {
+                    pos += 1u64
+                }
+                let (ts, te) = trim_ascii_bounds(val[start..pos])
+                let tok: [u8] = val[start + ts..start + te]
+                if tok.len() == 1u64 && tok[0u64] == 0x2Au8 {
+                    return false
+                }
+                if tok.len() > 0u64 {
+                    let v1: Option<ByteSpan> = find_header_span_ci(buf, spans, r1_start, r1_len, tok)
+                    let v2: Option<ByteSpan> = find_header_span_ci(buf, spans, r2_start, r2_len, tok)
+                    match v1 {
+                        .Some(sp1) => match v2 {
+                            .Some(sp2) => {
+                                if !std.bytes.eq(sp1.slice(buf), sp2.slice(buf)) {
+                                    return false
+                                }
+                            },
+                            .None => return false,
+                        },
+                        .None => {
+                            if v2 is .Some(_) {
+                                return false
+                            }
+                        },
+                    }
+                }
+                if pos == vlen {
+                    break
+                }
+                pos += 1u64
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation `before_request` decision (`Fresh`, `StaleRevalidate`, or
+/// `StalePassthrough`) with `@budget(max_heap_allocs: 0)`.
+pub fn PolicyView.before_request_decision(
+    p: PolicyView,
+    buf: [u8],
+    spans: [HeaderSpan],
+    req: RequestView,
+    now: u64,
+) -> BeforeRequestDecision {
+    let same_uri: bool = std.bytes.eq(req.uri.slice(buf), p.req.uri.slice(buf))
+    let h1: Option<ByteSpan> = find_header_span(
+        buf,
+        spans,
+        p.req.headers_start.to_u64(),
+        p.req.headers_len.to_u64(),
+        "host",
+    )
+    let h2: Option<ByteSpan> = find_header_span(
+        buf,
+        spans,
+        req.headers_start.to_u64(),
+        req.headers_len.to_u64(),
+        "host",
+    )
+    let same_host: bool = match h1 {
+        .Some(sp1) => match h2 {
+            .Some(sp2) => std.bytes.eq(sp1.slice(buf), sp2.slice(buf)),
+            .None => false,
+        },
+        .None => h2 is .None,
+    }
+    let matches_base: bool = same_uri && same_host && p.vary_matches(buf, spans, req)
+    let exact_match: bool = matches_base && p.core.method == req.method
+    let may_revalidate: bool = exact_match || req.method == .Head
+
+    if exact_match {
+        let req_cc_p: CacheControlParser = CacheControlParser.new()
+        let pragma_nc: bool = false
+        let saw_pragma: bool = false
+        let r_start: u64 = req.headers_start.to_u64()
+        let r_len: u64 = req.headers_len.to_u64()
+        let i: u64 = 0u64
+        while i < r_len {
+            let hs: HeaderSpan = spans[r_start + i]
+            let name: [u8] = hs.name.slice(buf)
+            if header_eq_lower(name, "cache-control") {
+                req_cc_p.feed(hs.value.slice(buf))
+            } else if !saw_pragma && header_eq_lower(name, "pragma") {
+                saw_pragma = true
+                pragma_nc = pragma_has_no_cache(hs.value.slice(buf))
+            }
+            i += 1u64
+        }
+        if p.core.satisfies_without_revalidation(req_cc_p.finish(), pragma_nc, now) {
+            return .Fresh
+        }
+    }
+
+    if may_revalidate {
+        .StaleRevalidate { matches: exact_match }
+    } else {
+        .StalePassthrough { matches: exact_match }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Output Header Buffer Helpers (`out_spans` + `out_buf`)
+// ---------------------------------------------------------------------------
+
+priv fn out_push_bytes(mut out_buf: [u8], pos: u64, src: [u8]) -> Option<(ByteSpan, u64)> {
+    let n: u64 = src.len()
+    if pos > out_buf.len() || n > out_buf.len() - pos {
+        return .None
+    }
+    let _ = std.slice.copy_bytes(mut out_buf[pos..pos + n], src)
+    .Some((ByteSpan.new(pos.to_u32(), n.to_u32()), pos + n))
+}
+
+priv fn out_push_lower_bytes(mut out_buf: [u8], pos: u64, src: [u8]) -> Option<(ByteSpan, u64)> {
+    let n: u64 = src.len()
+    if pos > out_buf.len() || n > out_buf.len() - pos {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        out_buf[pos + i] = if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+        i += 1u64
+    }
+    .Some((ByteSpan.new(pos.to_u32(), n.to_u32()), pos + n))
+}
+
+priv fn out_set_header(
+    mut out_spans: [HeaderSpan],
+    mut out_buf: [u8],
+    count: u64,
+    pos: u64,
+    name: [u8],
+    val: [u8],
+) -> Option<(u64, u64)> {
+    let (vsp, pos1) = out_push_bytes(mut out_buf, pos, val)?
+    // Overwrite first existing matching entry if present (keeping count unchanged)
+    let i: u64 = 0u64
+    while i < count {
+        if header_name_eq_ci(out_spans[i].name.slice(out_buf), name) {
+            out_spans[i] = HeaderSpan.new(out_spans[i].name, vsp)
+            return .Some((count, pos1))
+        }
+        i += 1u64
+    }
+    if count >= out_spans.len() {
+        return .None
+    }
+    let (nsp, pos2) = out_push_lower_bytes(mut out_buf, pos1, name)?
+    out_spans[count] = HeaderSpan.new(nsp, vsp)
+    .Some((count + 1u64, pos2))
+}
+
+priv fn out_append_header(
+    mut out_spans: [HeaderSpan],
+    mut out_buf: [u8],
+    count: u64,
+    pos: u64,
+    name: [u8],
+    val: [u8],
+) -> Option<(u64, u64)> {
+    if count >= out_spans.len() {
+        return .None
+    }
+    let (nsp, pos1) = out_push_lower_bytes(mut out_buf, pos, name)?
+    let (vsp, pos2) = out_push_bytes(mut out_buf, pos1, val)?
+    out_spans[count] = HeaderSpan.new(nsp, vsp)
+    .Some((count + 1u64, pos2))
+}
+
+priv fn out_remove_header(
+    mut out_spans: [HeaderSpan],
+    out_buf: [u8],
+    count: u64,
+    name: [u8],
+) -> u64 {
+    let dst: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        if !header_name_eq_ci(out_spans[i].name.slice(out_buf), name) {
+            if dst != i {
+                out_spans[dst] = out_spans[i]
+            }
+            dst += 1u64
+        }
+        i += 1u64
+    }
+    dst
+}
+
+priv fn is_nominated_by_connection(
+    buf: [u8],
+    spans: [HeaderSpan],
+    start: u64,
+    len: u64,
+    target_name: [u8],
+) -> bool {
+    let i: u64 = 0u64
+    while i < len {
+        let hs: HeaderSpan = spans[start + i]
+        if header_eq_lower(hs.name.slice(buf), "connection") {
+            if contains_comma_token_ci(hs.value.slice(buf), target_name) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn copy_filtered_headers_into(
+    buf: [u8],
+    spans: [HeaderSpan],
+    start: u64,
+    len: u64,
+    cargo_cult_stripped: bool,
+    stripped_cc: CacheControl,
+    mut out_spans: [HeaderSpan],
+    mut out_buf: [u8],
+) -> Option<(u64, u64)> {
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+
+    // First copy non-hop-by-hop, non-connection-nominated, non-warning headers.
+    let i: u64 = 0u64
+    while i < len {
+        let hs: HeaderSpan = spans[start + i]
+        let name: [u8] = hs.name.slice(buf)
+        if !is_hop_by_hop_header(name)
+            && !header_eq_lower(name, "warning")
+            && !is_nominated_by_connection(buf, spans, start, len, name)
+        {
+            if cargo_cult_stripped {
+                if header_eq_lower(name, "expires") || header_eq_lower(name, "pragma") {
+                    i += 1u64
+                    continue
+                }
+                if header_eq_lower(name, "cache-control") {
+                    let ccbuf: [u8; 256] = [0u8; 256]
+                    let cclen: u64 = format_cache_control_into(stripped_cc, mut ccbuf) ?? 0u64
+                    let (c2, p2) = out_set_header(
+                        mut out_spans,
+                        mut out_buf,
+                        count,
+                        pos,
+                        "cache-control",
+                        ccbuf[0u64..cclen],
+                    )?
+                    count = c2
+                    pos = p2
+                    i += 1u64
+                    continue
+                }
+            }
+            let (c2, p2) = out_set_header(
+                mut out_spans,
+                mut out_buf,
+                count,
+                pos,
+                name,
+                hs.value.slice(buf),
+            )?
+            count = c2
+            pos = p2
+        }
+        i += 1u64
+    }
+
+    // Filter non-1xx `Warning` entries directly into `out_buf`.
+    let w_start: u64 = pos
+    let w_pos: u64 = pos
+    let wi: u64 = 0u64
+    while wi < len {
+        let hs: HeaderSpan = spans[start + wi]
+        if header_eq_lower(hs.name.slice(buf), "warning") {
+            let val: [u8] = hs.value.slice(buf)
+            let vlen: u64 = val.len()
+            let cur: u64 = 0u64
+            while cur < vlen {
+                let seg: u64 = cur
+                while cur < vlen && val[cur] != 0x2Cu8 {
+                    cur += 1u64
+                }
+                let (ts, te) = trim_ascii_bounds(val[seg..cur])
+                let item: [u8] = val[seg + ts..seg + te]
+                if item.len() > 0u64 && !warning_starts_with_1(item) {
+                    if w_pos > w_start {
+                        if w_pos + 2u64 > out_buf.len() { return .None }
+                        out_buf[w_pos] = 0x2Cu8
+                        out_buf[w_pos + 1u64] = 0x20u8
+                        w_pos += 2u64
+                    }
+                    if w_pos + item.len() > out_buf.len() { return .None }
+                    let _ = std.slice.copy_bytes(mut out_buf[w_pos..w_pos + item.len()], item)
+                    w_pos += item.len()
+                }
+                if cur < vlen {
+                    cur += 1u64
+                }
+            }
+        }
+        wi += 1u64
+    }
+    if w_pos > w_start {
+        if count >= out_spans.len() { return .None }
+        let wsp: ByteSpan = ByteSpan.new(w_start.to_u32(), (w_pos - w_start).to_u32())
+        let (nsp, pos2) = out_push_bytes(mut out_buf, w_pos, "warning")?
+        out_spans[count] = HeaderSpan.new(nsp, wsp)
+        count += 1u64
+        pos = pos2
+    }
+
+    .Some((count, pos))
+}
+
+priv fn finalize_cached_response_headers(
+    core: PolicyCore,
+    now: u64,
+    mut out_spans: [HeaderSpan],
+    mut out_buf: [u8],
+    count: u64,
+    pos: u64,
+) -> Option<OutHeaders> {
+    let c: u64 = count
+    let p: u64 = pos
+    if core.needs_warning_113(now) {
+        let (c2, p2) = out_append_header(mut out_spans, mut out_buf, c, p, "warning", WARNING_113_HEURISTIC)?
+        c = c2
+        p = p2
+    }
+    let age_buf: [u8; 20] = [0u8; 20]
+    let age_len: u64 = format_u64_into(core.age(now), mut age_buf)?
+    let (c3, p3) = out_set_header(mut out_spans, mut out_buf, c, p, "age", age_buf[0u64..age_len])?
+    c = c3
+    p = p3
+
+    let date_buf: [u8; 32] = [0u8; 32]
+    let date_len: u64 = format_imf_fixdate_into(now.to_i64(), mut date_buf) ?? {
+        let _ = std.slice.copy_bytes(mut date_buf[0u64..29u64], "Thu, 01 Jan 1970 00:00:00 GMT")
+        29u64
+    }
+    let (c4, p4) = out_set_header(mut out_spans, mut out_buf, c, p, "date", date_buf[0u64..date_len])?
+    .Some(OutHeaders { count: c4, bytes_used: p4 })
+}
+
+/// Write updated cached response headers (hop-by-hop removed, 1xx warnings
+/// stripped, optional `Warning: 113`, fresh `Age` and `Date`) into caller stack
+/// buffers with **0 heap allocations**.
+pub fn PolicyView.response_headers_into(
+    p: PolicyView,
+    buf: [u8],
+    spans: [HeaderSpan],
+    now: u64,
+    mut out_spans: [HeaderSpan],
+    mut out_buf: [u8],
+) -> Option<OutHeaders> {
+    let (count, pos) = copy_filtered_headers_into(
+        buf,
+        spans,
+        p.res.headers_start.to_u64(),
+        p.res.headers_len.to_u64(),
+        (p.core.flags & PF_CARGO_CULT_STRIPPED) != 0u16,
+        p.core.res_cc,
+        mut out_spans,
+        mut out_buf,
+    )?
+    finalize_cached_response_headers(p.core, now, mut out_spans, mut out_buf, count, pos)
+}
+
+/// Write origin revalidation request headers (hop-by-hop and `If-Range`
+/// stripped, `If-None-Match` / `If-Modified-Since` added and filtered for
+/// weak-validator constraints) into caller stack buffers with **0 heap allocations**.
+pub fn PolicyView.revalidation_headers_into(
+    p: PolicyView,
+    buf: [u8],
+    spans: [HeaderSpan],
+    incoming_req: RequestView,
+    mut out_spans: [HeaderSpan],
+    mut out_buf: [u8],
+) -> Option<OutHeaders> {
+    let (count0, pos0) = copy_filtered_headers_into(
+        buf,
+        spans,
+        incoming_req.headers_start.to_u64(),
+        incoming_req.headers_len.to_u64(),
+        false,
+        CacheControl.empty(),
+        mut out_spans,
+        mut out_buf,
+    )?
+    let count: u64 = out_remove_header(mut out_spans, out_buf, count0, "if-range")
+    let pos: u64 = pos0
+
+    if !p.core.is_storable() {
+        count = out_remove_header(mut out_spans, out_buf, count, "if-none-match")
+        count = out_remove_header(mut out_spans, out_buf, count, "if-modified-since")
+        return .Some(OutHeaders { count: count, bytes_used: pos })
+    }
+
+    let r_start: u64 = p.res.headers_start.to_u64()
+    let r_len: u64 = p.res.headers_len.to_u64()
+
+    if find_header_span(buf, spans, r_start, r_len, "etag") is .Some(etag_sp) {
+        let etag: [u8] = etag_sp.slice(buf)
+        let inm_start: u64 = pos
+        let inm_pos: u64 = pos
+        let i: u64 = 0u64
+        while i < count {
+            if header_eq_lower(out_spans[i].name.slice(out_buf), "if-none-match") {
+                let vsp: ByteSpan = out_spans[i].value
+                let vstart: u64 = vsp.start.to_u64()
+                let vlen: u64 = vsp.len.to_u64()
+                let cur: u64 = 0u64
+                while cur < vlen {
+                    let seg: u64 = cur
+                    while cur < vlen && out_buf[vstart + cur] != 0x2Cu8 {
+                        cur += 1u64
+                    }
+                    let (ts, te) = trim_ascii_bounds(out_buf[vstart + seg..vstart + cur])
+                    let slen: u64 = te - ts
+                    if inm_pos > inm_start {
+                        if inm_pos + 2u64 > out_buf.len() { return .None }
+                        out_buf[inm_pos] = 0x2Cu8
+                        out_buf[inm_pos + 1u64] = 0x20u8
+                        inm_pos += 2u64
+                    }
+                    if inm_pos + slen > out_buf.len() { return .None }
+                    let k: u64 = 0u64
+                    while k < slen {
+                        out_buf[inm_pos + k] = out_buf[vstart + seg + ts + k]
+                        k += 1u64
+                    }
+                    inm_pos += slen
+                    if cur < vlen {
+                        cur += 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if inm_pos > inm_start {
+            if inm_pos + 2u64 > out_buf.len() { return .None }
+            out_buf[inm_pos] = 0x2Cu8
+            out_buf[inm_pos + 1u64] = 0x20u8
+            inm_pos += 2u64
+        }
+        if inm_pos + etag.len() > out_buf.len() { return .None }
+        let _ = std.slice.copy_bytes(mut out_buf[inm_pos..inm_pos + etag.len()], etag)
+        inm_pos += etag.len()
+
+        count = out_remove_header(mut out_spans, out_buf, count, "if-none-match")
+        if count >= out_spans.len() { return .None }
+        let vsp_new: ByteSpan = ByteSpan.new(inm_start.to_u32(), (inm_pos - inm_start).to_u32())
+        let (nsp_new, pos2) = out_push_bytes(mut out_buf, inm_pos, "if-none-match")?
+        out_spans[count] = HeaderSpan.new(nsp_new, vsp_new)
+        count += 1u64
+        pos = pos2
+    }
+
+    let forbids_weak: bool = p.core.method != .Get
+        || has_header_span(out_buf, out_spans, 0u64, count, "accept-ranges")
+        || has_header_span(out_buf, out_spans, 0u64, count, "if-match")
+        || has_header_span(out_buf, out_spans, 0u64, count, "if-unmodified-since")
+
+    if forbids_weak {
+        count = out_remove_header(mut out_spans, out_buf, count, "if-modified-since")
+        let s_start: u64 = pos
+        let s_pos: u64 = pos
+        let i: u64 = 0u64
+        while i < count {
+            if header_eq_lower(out_spans[i].name.slice(out_buf), "if-none-match") {
+                let vsp: ByteSpan = out_spans[i].value
+                let vstart: u64 = vsp.start.to_u64()
+                let vlen: u64 = vsp.len.to_u64()
+                let cur: u64 = 0u64
+                while cur < vlen {
+                    let seg: u64 = cur
+                    while cur < vlen && out_buf[vstart + cur] != 0x2Cu8 {
+                        cur += 1u64
+                    }
+                    let (ts, te) = trim_ascii_bounds(out_buf[vstart + seg..vstart + cur])
+                    let slen: u64 = te - ts
+                    if slen > 0u64 && !is_weak_etag(out_buf[vstart + seg + ts..vstart + seg + te]) {
+                        if s_pos > s_start {
+                            if s_pos + 2u64 > out_buf.len() { return .None }
+                            out_buf[s_pos] = 0x2Cu8
+                            out_buf[s_pos + 1u64] = 0x20u8
+                            s_pos += 2u64
+                        }
+                        if s_pos + slen > out_buf.len() { return .None }
+                        let k: u64 = 0u64
+                        while k < slen {
+                            out_buf[s_pos + k] = out_buf[vstart + seg + ts + k]
+                            k += 1u64
+                        }
+                        s_pos += slen
+                    }
+                    if cur < vlen {
+                        cur += 1u64
+                    }
+                }
+            }
+            i += 1u64
+        }
+        count = out_remove_header(mut out_spans, out_buf, count, "if-none-match")
+        if s_pos > s_start {
+            if count >= out_spans.len() { return .None }
+            let vsp_s: ByteSpan = ByteSpan.new(s_start.to_u32(), (s_pos - s_start).to_u32())
+            let (nsp_s, pos2) = out_push_bytes(mut out_buf, s_pos, "if-none-match")?
+            out_spans[count] = HeaderSpan.new(nsp_s, vsp_s)
+            count += 1u64
+            pos = pos2
+        }
+    } else if !has_header_span(out_buf, out_spans, 0u64, count, "if-modified-since") {
+        if find_header_span(buf, spans, r_start, r_len, "last-modified") is .Some(lm_sp) {
+            let (c2, p2) = out_set_header(
+                mut out_spans,
+                mut out_buf,
+                count,
+                pos,
+                "if-modified-since",
+                lm_sp.slice(buf),
+            )?
+            count = c2
+            pos = p2
+        }
+    }
+
+    .Some(OutHeaders { count: count, bytes_used: pos })
+}
+
+/// Zero-allocation origin revalidation merge (`after_response`) operating
+/// directly over caller flat buffers with **0 heap allocations**.
+pub fn PolicyView.after_response_into(
+    p: PolicyView,
+    buf: [u8],
+    spans: [HeaderSpan],
+    request: RequestView,
+    response: ResponseView,
+    reval_time: u64,
+    mut out_spans: [HeaderSpan],
+    mut out_buf: [u8],
+) -> Option<AfterResponseView> {
+    let old_s: u64 = p.res.headers_start.to_u64()
+    let old_n: u64 = p.res.headers_len.to_u64()
+    let new_s: u64 = response.headers_start.to_u64()
+    let new_n: u64 = response.headers_len.to_u64()
+
+    let old_etag: Option<[u8]> = match find_header_span(buf, spans, old_s, old_n, "etag") {
+        .Some(sp) => .Some(sp.slice(buf)),
+        .None => .None,
+    }
+    let old_lm: Option<[u8]> = match find_header_span(buf, spans, old_s, old_n, "last-modified") {
+        .Some(sp) => .Some(sp.slice(buf)),
+        .None => .None,
+    }
+    let new_etag: Option<[u8]> = match find_header_span(buf, spans, new_s, new_n, "etag") {
+        .Some(sp) => .Some(sp.slice(buf)),
+        .None => .None,
+    }
+    let new_lm: Option<[u8]> = match find_header_span(buf, spans, new_s, new_n, "last-modified") {
+        .Some(sp) => .Some(sp.slice(buf)),
+        .None => .None,
+    }
+
+    let matches: bool = check_304_validators(response.status, old_etag, old_lm, new_etag, new_lm)
+
+    if !matches {
+        let np: PolicyView = PolicyView.new_options(
+            buf,
+            spans,
+            request,
+            response,
+            reval_time,
+            p.core.opts,
+        )
+        let oh: OutHeaders = np.response_headers_into(buf, spans, reval_time, mut out_spans, mut out_buf)?
+        return .Some(AfterResponseView {
+            not_modified: false,
+            status: response.status,
+            policy: np,
+            headers: oh,
+        })
+    }
+
+    // `matches == true`: virtually overlay non-excluded `response` headers onto `p.res`
+    // in a single pass to compute the new `PolicyCore` AND emit filtered response headers.
+    let req_cc_p: CacheControlParser = CacheControlParser.new()
+    let res_cc_p: CacheControlParser = CacheControlParser.new()
+    let flags: u16 = 0u16
+
+    let rq_s: u64 = request.headers_start.to_u64()
+    let rq_n: u64 = request.headers_len.to_u64()
+    let ri: u64 = 0u64
+    while ri < rq_n {
+        let hs: HeaderSpan = spans[rq_s + ri]
+        let name: [u8] = hs.name.slice(buf)
+        if header_eq_lower(name, "cache-control") {
+            req_cc_p.feed(hs.value.slice(buf))
+        } else if header_eq_lower(name, "authorization") {
+            flags = flags | PF_HAS_REQ_AUTH
+        }
+        ri += 1u64
+    }
+    let req_cc: CacheControl = req_cc_p.finish()
+
+    let has_res_cc: bool = false
+    let res_pragma_nc: bool = false
+    let saw_pragma: bool = false
+    let saw_age: bool = false
+    let saw_date: bool = false
+    let saw_expires: bool = false
+    let saw_lm: bool = false
+    let saw_vary_first: bool = false
+    let age_header: u64 = 0u64
+    let server_date: u64 = reval_time
+    let expires: ParsedHeaderDate = .Absent
+    let last_modified: ParsedHeaderDate = .Absent
+
+    let si: u64 = 0u64
+    while si < old_n {
+        let hs: HeaderSpan = spans[old_s + si]
+        let name: [u8] = hs.name.slice(buf)
+        let eff_val_sp: ByteSpan = if !is_excluded_from_revalidation_update(name) {
+            find_header_span_ci(buf, spans, new_s, new_n, name) ?? hs.value
+        } else {
+            hs.value
+        }
+        let val: [u8] = eff_val_sp.slice(buf)
+        if header_eq_lower(name, "cache-control") {
+            has_res_cc = true
+            res_cc_p.feed(val)
+        } else if header_eq_lower(name, "set-cookie") {
+            flags = flags | PF_HAS_RES_SET_COOKIE
+        } else if header_eq_lower(name, "vary") {
+            flags = flags | PF_HAS_RES_VARY
+            if !saw_vary_first {
+                saw_vary_first = true
+                if vary_is_star(val) {
+                    flags = flags | PF_HAS_RES_VARY_STAR
+                }
+            }
+        } else if header_eq_lower(name, "age") {
+            if !saw_age {
+                saw_age = true
+                age_header = parse_delta_seconds(val) ?? 0u64
+            }
+        } else if header_eq_lower(name, "date") {
+            if !saw_date {
+                saw_date = true
+                server_date = parse_server_date_or_default(val, reval_time)
+            }
+        } else if header_eq_lower(name, "expires") {
+            if !saw_expires {
+                saw_expires = true
+                expires = parse_header_date_clamped(val)
+            }
+        } else if header_eq_lower(name, "last-modified") {
+            flags = flags | PF_HAS_RES_LAST_MODIFIED
+            if !saw_lm {
+                saw_lm = true
+                last_modified = parse_header_date_clamped(val)
+            }
+        } else if header_eq_lower(name, "pragma") {
+            if !saw_pragma {
+                saw_pragma = true
+                res_pragma_nc = pragma_has_no_cache(val)
+            }
+        } else if header_eq_lower(name, "etag") {
+            flags = flags | PF_HAS_RES_ETAG
+        }
+        si += 1u64
+    }
+
+    let res_cc: CacheControl = res_cc_p.finish()
+    let cargo_stripped: bool = false
+    if p.core.opts.ignore_cargo_cult && res_cc.pre_check() && res_cc.post_check() {
+        res_cc = res_cc.strip_cargo_cult()
+        flags = flags | PF_CARGO_CULT_STRIPPED
+        expires = .Absent
+        cargo_stripped = true
+    } else if !has_res_cc && res_pragma_nc {
+        res_cc = res_cc.with_no_cache()
+    }
+
+    let new_core: PolicyCore = PolicyCore {
+        status: p.core.status,
+        method: request.method,
+        opts: p.core.opts,
+        res_cc: res_cc,
+        req_cc: req_cc,
+        response_time: reval_time,
+        age_header: age_header,
+        server_date: server_date,
+        expires: expires,
+        last_modified: last_modified,
+        flags: flags,
+    }
+
+    // Materialize filtered merged response headers into `out_spans` / `out_buf`.
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < old_n {
+        let hs: HeaderSpan = spans[old_s + oi]
+        let name: [u8] = hs.name.slice(buf)
+        let eff_sp: ByteSpan = if !is_excluded_from_revalidation_update(name) {
+            find_header_span_ci(buf, spans, new_s, new_n, name) ?? hs.value
+        } else {
+            hs.value
+        }
+        // Check `Connection` nominated removal against merged connection value
+        let nominated: bool = false
+        let ci: u64 = 0u64
+        while ci < old_n {
+            let chs: HeaderSpan = spans[old_s + ci]
+            if header_eq_lower(chs.name.slice(buf), "connection") {
+                let cval_sp: ByteSpan = find_header_span(buf, spans, new_s, new_n, "connection") ?? chs.value
+                if contains_comma_token_ci(cval_sp.slice(buf), name) {
+                    nominated = true
+                    break
+                }
+            }
+            ci += 1u64
+        }
+        if !is_hop_by_hop_header(name) && !header_eq_lower(name, "warning") && !nominated {
+            if cargo_stripped {
+                if header_eq_lower(name, "expires") || header_eq_lower(name, "pragma") {
+                    oi += 1u64
+                    continue
+                }
+                if header_eq_lower(name, "cache-control") {
+                    let ccbuf: [u8; 256] = [0u8; 256]
+                    let cclen: u64 = format_cache_control_into(new_core.res_cc, mut ccbuf) ?? 0u64
+                    let (c2, p2) = out_set_header(
+                        mut out_spans,
+                        mut out_buf,
+                        count,
+                        pos,
+                        "cache-control",
+                        ccbuf[0u64..cclen],
+                    )?
+                    count = c2
+                    pos = p2
+                    oi += 1u64
+                    continue
+                }
+            }
+            let (c2, p2) = out_set_header(
+                mut out_spans,
+                mut out_buf,
+                count,
+                pos,
+                name,
+                eff_sp.slice(buf),
+            )?
+            count = c2
+            pos = p2
+        }
+        oi += 1u64
+    }
+
+    // Filter non-1xx `Warning` entries from merged response
+    let w_start: u64 = pos
+    let w_pos: u64 = pos
+    let wi: u64 = 0u64
+    while wi < old_n {
+        let hs: HeaderSpan = spans[old_s + wi]
+        if header_eq_lower(hs.name.slice(buf), "warning") {
+            let eff_sp: ByteSpan = find_header_span(buf, spans, new_s, new_n, "warning") ?? hs.value
+            let val: [u8] = eff_sp.slice(buf)
+            let vlen: u64 = val.len()
+            let cur: u64 = 0u64
+            while cur < vlen {
+                let seg: u64 = cur
+                while cur < vlen && val[cur] != 0x2Cu8 {
+                    cur += 1u64
+                }
+                let (ts, te) = trim_ascii_bounds(val[seg..cur])
+                let item: [u8] = val[seg + ts..seg + te]
+                if item.len() > 0u64 && !warning_starts_with_1(item) {
+                    if w_pos > w_start {
+                        if w_pos + 2u64 > out_buf.len() { return .None }
+                        out_buf[w_pos] = 0x2Cu8
+                        out_buf[w_pos + 1u64] = 0x20u8
+                        w_pos += 2u64
+                    }
+                    if w_pos + item.len() > out_buf.len() { return .None }
+                    let _ = std.slice.copy_bytes(mut out_buf[w_pos..w_pos + item.len()], item)
+                    w_pos += item.len()
+                }
+                if cur < vlen {
+                    cur += 1u64
+                }
+            }
+            break
+        }
+        wi += 1u64
+    }
+    if w_pos > w_start {
+        if count >= out_spans.len() { return .None }
+        let wsp: ByteSpan = ByteSpan.new(w_start.to_u32(), (w_pos - w_start).to_u32())
+        let (nsp, pos2) = out_push_bytes(mut out_buf, w_pos, "warning")?
+        out_spans[count] = HeaderSpan.new(nsp, wsp)
+        count += 1u64
+        pos = pos2
+    }
+
+    let oh: OutHeaders = finalize_cached_response_headers(
+        new_core,
+        reval_time,
+        mut out_spans,
+        mut out_buf,
+        count,
+        pos,
+    )?
+
+    .Some(AfterResponseView {
+        not_modified: true,
+        status: p.core.status,
+        policy: PolicyView {
+            req: request,
+            res: p.res,
+            core: new_core,
+        },
+        headers: oh,
+    })
+}

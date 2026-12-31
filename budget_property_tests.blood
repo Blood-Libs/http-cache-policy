@@ -1,0 +1,574 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// round-trip & differential equivalence tests (`CachePolicy` vs `PolicyView`),
+/// and adversarial/fuzz zero-trap tests for `http_cache_policy`.
+namespace http_cache_policy
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_http_date() -> u64 {
+    let t1: i64 = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") ?? 0i64
+    let t2: i64 = parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT") ?? 0i64
+    let t3: i64 = parse_http_date("Sun Nov  6 08:49:37 1994") ?? 0i64
+    let t4: i64 = parse_http_date("Sun, 06 Nov 1994 08:49:37 +0000") ?? 0i64
+    assert t1 == 784_111_777i64 && t2 == t1 && t3 == t1 && t4 == t1
+
+    let buf: [u8; 32] = [0u8; 32]
+    let n1: u64 = format_imf_fixdate_into(t1, mut buf) ?? 0u64
+    assert n1 == 29u64 && std.bytes.eq(buf[0u64..n1], "Sun, 06 Nov 1994 08:49:37 GMT")
+    let n2: u64 = format_rfc2822_utc_into(t1, mut buf) ?? 0u64
+    assert n2 == 31u64 && std.bytes.eq(buf[0u64..n2], "Sun, 06 Nov 1994 08:49:37 +0000")
+    n1 + n2
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_cache_control() -> u64 {
+    let cc: CacheControl = parse_cache_control(
+        "public, max-age=3600, s-maxage=7200, private=\"Set-Cookie, X-Tok\", stale-while-revalidate=30",
+    )
+    assert cc.public() && cc.private()
+    assert cc.max_age == .Seconds(3600u64)
+    assert cc.s_maxage == .Seconds(7200u64)
+
+    let buf: [u8; 256] = [0u8; 256]
+    let flen: u64 = format_cache_control_into(cc, mut buf) ?? 0u64
+    assert flen > 0u64
+    let reparsed: CacheControl = parse_cache_control(buf[0u64..flen])
+    assert reparsed == cc
+
+    let ubuf: [u8; 32] = [0u8; 32]
+    let ulen: u64 = unescape_quoted_into("foo\\\"bar\\\\baz", mut ubuf) ?? 0u64
+    assert ulen == 11u64
+    flen + ulen
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_etag_and_vary() -> u64 {
+    assert etag_strong_match("\"v42\"", "\"v42\"")
+    assert !etag_strong_match("W/\"v42\"", "\"v42\"")
+    assert etag_weak_match("W/\"v42\"", "\"v42\"")
+    assert etag_matches_revalidation(.Some("W/\"v42\""), .Some("\"v42\""))
+    assert pragma_has_no_cache("NO-CACHE")
+    assert contains_comma_token_ci("keep-alive, X-Custom", "x-custom")
+    assert vary_contains_star("Accept-Encoding, *")
+    1u64
+}
+
+priv fn pack_bytes(mut buf: [u8], pos: u64, src: [u8]) -> (ByteSpan, u64) {
+    let n: u64 = src.len()
+    let _ = std.slice.copy_bytes(mut buf[pos..pos + n], src)
+    (ByteSpan.new(pos.to_u32(), n.to_u32()), pos + n)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_policy_view_full_lifecycle() -> u64 {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let spans: [HeaderSpan; 24] = [HeaderSpan.empty(); 24]
+    let pos: u64 = 0u64
+    let sc: u64 = 0u64
+
+    // Request 1: GET /api/catalog (Host + Accept-Encoding)
+    let (uri1, p1) = pack_bytes(mut buf, pos, "/api/catalog")
+    pos = p1
+    let r1_start: u32 = sc.to_u32()
+    let (n0, p2) = pack_bytes(mut buf, pos, "host")
+    let (v0, p3) = pack_bytes(mut buf, p2, "cdn.example.com")
+    spans[sc] = HeaderSpan.new(n0, v0)
+    sc += 1u64
+    let (n1, p4) = pack_bytes(mut buf, p3, "accept-encoding")
+    let (v1, p5) = pack_bytes(mut buf, p4, "br")
+    spans[sc] = HeaderSpan.new(n1, v1)
+    sc += 1u64
+    pos = p5
+    let req1: RequestView = RequestView { method: .Get, uri: uri1, headers_start: r1_start, headers_len: 2u32 }
+
+    // Response 1: 200 OK (Cache-Control, Vary, ETag, Content-Length, Connection, X-Hop)
+    let res1_start: u32 = sc.to_u32()
+    let (rn0, q1) = pack_bytes(mut buf, pos, "cache-control")
+    let (rv0, q2) = pack_bytes(mut buf, q1, "public, max-age=120, s-maxage=300")
+    spans[sc] = HeaderSpan.new(rn0, rv0)
+    sc += 1u64
+    let (rn1, q3) = pack_bytes(mut buf, q2, "vary")
+    let (rv1, q4) = pack_bytes(mut buf, q3, "Accept-Encoding")
+    spans[sc] = HeaderSpan.new(rn1, rv1)
+    sc += 1u64
+    let (rn2, q5) = pack_bytes(mut buf, q4, "etag")
+    let (rv2, q6) = pack_bytes(mut buf, q5, "\"e-100\"")
+    spans[sc] = HeaderSpan.new(rn2, rv2)
+    sc += 1u64
+    let (rn3, q7) = pack_bytes(mut buf, q6, "content-length")
+    let (rv3, q8) = pack_bytes(mut buf, q7, "8192")
+    spans[sc] = HeaderSpan.new(rn3, rv3)
+    sc += 1u64
+    let (rn4, q9) = pack_bytes(mut buf, q8, "connection")
+    let (rv4, q10) = pack_bytes(mut buf, q9, "x-hop")
+    spans[sc] = HeaderSpan.new(rn4, rv4)
+    sc += 1u64
+    let (rn5, q11) = pack_bytes(mut buf, q10, "x-hop")
+    let (rv5, q12) = pack_bytes(mut buf, q11, "drop-me")
+    spans[sc] = HeaderSpan.new(rn5, rv5)
+    sc += 1u64
+    pos = q12
+    let res1: ResponseView = ResponseView { status: 200u16, headers_start: res1_start, headers_len: 6u32 }
+
+    // Revalidation 304 response
+    let res2_start: u32 = sc.to_u32()
+    let (tn0, r1) = pack_bytes(mut buf, pos, "etag")
+    let (tv0, r2) = pack_bytes(mut buf, r1, "\"e-100\"")
+    spans[sc] = HeaderSpan.new(tn0, tv0)
+    sc += 1u64
+    let (tn1, r3) = pack_bytes(mut buf, r2, "cache-control")
+    let (tv1, r4) = pack_bytes(mut buf, r3, "public, s-maxage=900")
+    spans[sc] = HeaderSpan.new(tn1, tv1)
+    sc += 1u64
+    let (tn2, r5) = pack_bytes(mut buf, r4, "content-length")
+    let (tv2, r6) = pack_bytes(mut buf, r5, "0")
+    spans[sc] = HeaderSpan.new(tn2, tv2)
+    sc += 1u64
+    let _ = r6
+    let res2: ResponseView = ResponseView { status: 304u16, headers_start: res2_start, headers_len: 3u32 }
+
+    let t0: u64 = 1_700_000_000u64
+    let pv: PolicyView = PolicyView.new_options(buf, spans, req1, res1, t0, CacheOptions.default())
+    assert pv.is_storable()
+    assert pv.max_age() == 300u64
+    assert pv.time_to_live(t0 + 40u64) == 260u64
+    assert !pv.is_stale(t0 + 40u64)
+
+    let out_spans: [HeaderSpan; 32] = [HeaderSpan.empty(); 32]
+    let out_buf: [u8; 2048] = [0u8; 2048]
+
+    // Fresh hit at t0 + 40
+    assert pv.before_request_decision(buf, spans, req1, t0 + 40u64) == .Fresh
+    let oh_fresh: OutHeaders = pv.response_headers_into(
+        buf,
+        spans,
+        t0 + 40u64,
+        mut out_spans,
+        mut out_buf,
+    ) ?? OutHeaders { count: 0u64, bytes_used: 0u64 }
+    assert oh_fresh.count > 0u64
+    assert !has_header_span(out_buf, out_spans, 0u64, oh_fresh.count, "x-hop")
+    assert !has_header_span(out_buf, out_spans, 0u64, oh_fresh.count, "connection")
+
+    // Stale at t0 + 400 -> revalidation headers include If-None-Match
+    assert pv.before_request_decision(buf, spans, req1, t0 + 400u64) == .StaleRevalidate { matches: true }
+    let oh_reval: OutHeaders = pv.revalidation_headers_into(
+        buf,
+        spans,
+        req1,
+        mut out_spans,
+        mut out_buf,
+    ) ?? OutHeaders { count: 0u64, bytes_used: 0u64 }
+    let inm_sp: ByteSpan = find_header_span(out_buf, out_spans, 0u64, oh_reval.count, "if-none-match")
+        ?? ByteSpan.empty()
+    assert std.bytes.eq(inm_sp.slice(out_buf), "\"e-100\"")
+
+    // 304 Not Modified merge -> zero alloc!
+    let ar: AfterResponseView = pv.after_response_into(
+        buf,
+        spans,
+        req1,
+        res2,
+        t0 + 401u64,
+        mut out_spans,
+        mut out_buf,
+    ) ?? {
+        assert false
+        return 0u64
+    }
+    assert ar.not_modified
+    assert ar.status == 200u16
+    assert ar.policy.max_age() == 900u64
+    let cl_sp: ByteSpan = find_header_span(out_buf, out_spans, 0u64, ar.headers.count, "content-length")
+        ?? ByteSpan.empty()
+    assert std.bytes.eq(cl_sp.slice(out_buf), "8192")
+    ar.policy.max_age()
+}
+
+test "budget_zero_alloc_http_date" {
+    assert proof_zero_alloc_http_date() == 60u64
+}
+
+test "budget_zero_alloc_cache_control" {
+    assert proof_zero_alloc_cache_control() > 11u64
+}
+
+test "budget_zero_alloc_etag_and_vary" {
+    assert proof_zero_alloc_etag_and_vary() == 1u64
+}
+
+test "budget_zero_alloc_policy_view_full_lifecycle" {
+    assert proof_zero_alloc_policy_view_full_lifecycle() == 900u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests & Differential Equivalence (`CachePolicy` vs `PolicyView`)
+// ---------------------------------------------------------------------------
+
+test "property_http_date_format_parse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Random timestamp across ~530 years (1970-01-01 .. 2500-01-01)
+    let ts: i64 = t.pick(16_725_225_600u64).to_i64()
+    let buf: [u8; 32] = [0u8; 32]
+
+    let n_imf: u64 = format_imf_fixdate_into(ts, mut buf) ?? 0u64
+    assert n_imf == 29u64
+    assert parse_imf_fixdate(buf[0u64..n_imf]) == .Some(ts)
+    assert parse_http_date(buf[0u64..n_imf]) == .Some(ts)
+
+    let n_2822: u64 = format_rfc2822_utc_into(ts, mut buf) ?? 0u64
+    assert n_2822 == 31u64
+    assert parse_rfc2822_date(buf[0u64..n_2822]) == .Some(ts)
+    assert parse_http_date(buf[0u64..n_2822]) == .Some(ts)
+}
+
+test "property_cache_control_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cc: CacheControl = CacheControl.empty()
+    if t.pick(2u64) == 1u64 { cc = cc.with_public() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_private() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_no_cache() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_no_store() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_no_transform() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_must_revalidate() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_proxy_revalidate() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_immutable() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_only_if_cached() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_must_understand() }
+    if t.pick(2u64) == 1u64 { cc = cc.with_max_age(t.pick(100_000u64)) }
+    if t.pick(2u64) == 1u64 { cc = cc.with_s_maxage(t.pick(100_000u64)) }
+    match t.pick(3u64) {
+        0u64 => (),
+        1u64 => cc = cc.with_max_stale(.None),
+        _ => cc = cc.with_max_stale(.Some(t.pick(10_000u64))),
+    }
+    if t.pick(2u64) == 1u64 { cc = cc.with_min_fresh(t.pick(10_000u64)) }
+    if t.pick(2u64) == 1u64 { cc = cc.with_stale_while_revalidate(t.pick(10_000u64)) }
+    if t.pick(2u64) == 1u64 { cc = cc.with_stale_if_error(t.pick(10_000u64)) }
+
+    let buf: [u8; 320] = [0u8; 320]
+    let n: u64 = format_cache_control_into(cc, mut buf) ?? 0u64
+    let parsed: CacheControl = parse_cache_control(buf[0u64..n])
+    assert parsed == cc
+}
+
+priv fn append_hdr_both(
+    mut owned: Headers,
+    mut buf: [u8],
+    mut spans: [HeaderSpan],
+    pos: u64,
+    sc: u64,
+    name: str,
+    val: str,
+) -> (u64, u64) {
+    owned.append(name, val)
+    let (nsp, p1) = pack_bytes(mut buf, pos, name)
+    let (vsp, p2) = pack_bytes(mut buf, p1, val)
+    spans[sc] = HeaderSpan.new(nsp, vsp)
+    (p2, sc + 1u64)
+}
+
+test "property_differential_owned_vs_zero_alloc_policy_view" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let methods: [Method; 4] = [.Get, .Head, .Post, .Put]
+    let statuses: [u16; 6] = [200u16, 204u16, 302u16, 404u16, 206u16, 500u16]
+    let ccs: [str; 8] = [
+        "public, max-age=120",
+        "s-maxage=300, max-age=60",
+        "private, max-age=180",
+        "no-cache",
+        "no-store",
+        "immutable",
+        "max-age=60, must-revalidate",
+        "no-store, no-cache, must-revalidate, pre-check=0, post-check=0",
+    ]
+    let req_ccs: [str; 5] = ["", "no-cache", "max-age=30", "min-fresh=20", "max-stale=50"]
+    let etags: [str; 4] = ["", "\"v1\"", "W/\"v1\"", "\"v2\""]
+
+    let m1: Method = methods[t.pick(4u64)]
+    let m2: Method = methods[t.pick(4u64)]
+    let st1: u16 = statuses[t.pick(6u64)]
+    let shared: bool = t.pick(2u64) == 1u64
+    let ignore_cc: bool = t.pick(2u64) == 1u64
+    let opts: CacheOptions = CacheOptions {
+        shared: shared,
+        cache_heuristic: 0.1f32,
+        immutable_min_time_to_live_secs: 86_400u64,
+        ignore_cargo_cult: ignore_cc,
+    }
+    let t0: u64 = 1_700_000_000u64
+    let now: u64 = t0 + t.pick(400u64)
+
+    let buf: [u8; 2048] = [0u8; 2048]
+    let spans: [HeaderSpan; 48] = [HeaderSpan.empty(); 48]
+    let pos: u64 = 0u64
+    let sc: u64 = 0u64
+
+    // Build req1
+    let uri1_s: str = "/res/1"
+    let (uri1_sp, p0) = pack_bytes(mut buf, pos, uri1_s)
+    pos = p0
+    let r1_h: Headers = Headers.new()
+    let r1_start: u32 = sc.to_u32()
+    let (p1, s1) = append_hdr_both(mut r1_h, mut buf, mut spans, pos, sc, "host", "ex.org")
+    pos = p1
+    sc = s1
+    if t.pick(3u64) == 0u64 {
+        let (pa, sa) = append_hdr_both(mut r1_h, mut buf, mut spans, pos, sc, "authorization", "Bearer x")
+        pos = pa
+        sc = sa
+    }
+    if t.pick(2u64) == 0u64 {
+        let (pa, sa) = append_hdr_both(mut r1_h, mut buf, mut spans, pos, sc, "accept-encoding", "gzip")
+        pos = pa
+        sc = sa
+    }
+    let req1_v: RequestView = RequestView {
+        method: m1,
+        uri: uri1_sp,
+        headers_start: r1_start,
+        headers_len: (sc - r1_start.to_u64()).to_u32(),
+    }
+    let req1_o: Request = Request.with_headers(m1, uri1_s, r1_h)
+
+    // Build res1
+    let res1_h: Headers = Headers.new()
+    let res1_start: u32 = sc.to_u32()
+    let cc_choice: str = ccs[t.pick(8u64)]
+    let (p2, s2) = append_hdr_both(mut res1_h, mut buf, mut spans, pos, sc, "cache-control", cc_choice)
+    pos = p2
+    sc = s2
+    if t.pick(3u64) == 0u64 {
+        let (pa, sa) = append_hdr_both(mut res1_h, mut buf, mut spans, pos, sc, "vary", "Accept-Encoding")
+        pos = pa
+        sc = sa
+    }
+    if t.pick(3u64) == 0u64 {
+        let (pa, sa) = append_hdr_both(mut res1_h, mut buf, mut spans, pos, sc, "set-cookie", "a=1")
+        pos = pa
+        sc = sa
+    }
+    let et1: str = etags[t.pick(4u64)]
+    if et1.len() > 0u64 {
+        let (pa, sa) = append_hdr_both(mut res1_h, mut buf, mut spans, pos, sc, "etag", et1)
+        pos = pa
+        sc = sa
+    }
+    if t.pick(2u64) == 0u64 {
+        let (pa, sa) = append_hdr_both(mut res1_h, mut buf, mut spans, pos, sc, "age", "15")
+        pos = pa
+        sc = sa
+    }
+    let res1_v: ResponseView = ResponseView {
+        status: st1,
+        headers_start: res1_start,
+        headers_len: (sc - res1_start.to_u64()).to_u32(),
+    }
+    let res1_o: Response = Response.with_headers(st1, res1_h)
+
+    // Build req2
+    let uri2_s: str = if t.pick(4u64) == 0u64 { "/res/2" } else { "/res/1" }
+    let (uri2_sp, p3) = pack_bytes(mut buf, pos, uri2_s)
+    pos = p3
+    let r2_h: Headers = Headers.new()
+    let r2_start: u32 = sc.to_u32()
+    let (p4, s4) = append_hdr_both(mut r2_h, mut buf, mut spans, pos, sc, "host", "ex.org")
+    pos = p4
+    sc = s4
+    if t.pick(2u64) == 0u64 {
+        let (pa, sa) = append_hdr_both(mut r2_h, mut buf, mut spans, pos, sc, "accept-encoding", "gzip")
+        pos = pa
+        sc = sa
+    }
+    let rcc: str = req_ccs[t.pick(5u64)]
+    if rcc.len() > 0u64 {
+        let (pa, sa) = append_hdr_both(mut r2_h, mut buf, mut spans, pos, sc, "cache-control", rcc)
+        pos = pa
+        sc = sa
+    }
+    let req2_v: RequestView = RequestView {
+        method: m2,
+        uri: uri2_sp,
+        headers_start: r2_start,
+        headers_len: (sc - r2_start.to_u64()).to_u32(),
+    }
+    let req2_o: Request = Request.with_headers(m2, uri2_s, r2_h)
+
+    // Build res2 (304 or 200)
+    let st2: u16 = if t.pick(2u64) == 0u64 { 304u16 } else { 200u16 }
+    let res2_h: Headers = Headers.new()
+    let res2_start: u32 = sc.to_u32()
+    let (p5, s5) = append_hdr_both(mut res2_h, mut buf, mut spans, pos, sc, "cache-control", "public, max-age=500")
+    pos = p5
+    sc = s5
+    let et2: str = etags[t.pick(4u64)]
+    if et2.len() > 0u64 {
+        let (pa, sa) = append_hdr_both(mut res2_h, mut buf, mut spans, pos, sc, "etag", et2)
+        pos = pa
+        sc = sa
+    }
+    let res2_v: ResponseView = ResponseView {
+        status: st2,
+        headers_start: res2_start,
+        headers_len: (sc - res2_start.to_u64()).to_u32(),
+    }
+    let res2_o: Response = Response.with_headers(st2, res2_h)
+
+    // Evaluate both owned `CachePolicy` and zero-alloc `PolicyView`
+    let po: CachePolicy = CachePolicy.new_options(req1_o, res1_o, t0, opts)
+    let pv: PolicyView = PolicyView.new_options(buf, spans, req1_v, res1_v, t0, opts)
+
+    assert po.is_storable() == pv.is_storable()
+    assert po.max_age() == pv.max_age()
+    assert po.age(now) == pv.age(now)
+    assert po.time_to_live(now) == pv.time_to_live(now)
+    assert po.is_stale(now) == pv.is_stale(now)
+    assert po.vary_matches(req2_o) == pv.vary_matches(buf, spans, req2_v)
+
+    let out_spans: [HeaderSpan; 48] = [HeaderSpan.empty(); 48]
+    let out_buf: [u8; 2048] = [0u8; 2048]
+
+    let bro: BeforeRequest = po.before_request(req2_o, now)
+    let brv: BeforeRequestDecision = pv.before_request_decision(buf, spans, req2_v, now)
+    match bro {
+        .Fresh(resp_o) => {
+            assert brv == .Fresh
+            let oh: OutHeaders = pv.response_headers_into(buf, spans, now, mut out_spans, mut out_buf) ?? {
+                assert false
+                return
+            }
+            let age_v: ByteSpan = find_header_span(out_buf, out_spans, 0u64, oh.count, "age") ?? ByteSpan.empty()
+            assert resp_o.headers.get("age") == .Some(u64_to_str(po.age(now)))
+            assert std.bytes.eq(age_v.slice(out_buf), resp_o.headers.get("age") ?? "")
+        },
+        .Stale { request, matches } => {
+            match brv {
+                .Fresh => assert false,
+                .StaleRevalidate { matches: mv } => {
+                    assert mv == matches
+                    let oh: OutHeaders = pv.revalidation_headers_into(
+                        buf,
+                        spans,
+                        req2_v,
+                        mut out_spans,
+                        mut out_buf,
+                    ) ?? {
+                        assert false
+                        return
+                    }
+                    let inm_o: Option<str> = request.headers.get("if-none-match")
+                    let inm_v: Option<ByteSpan> = find_header_span(out_buf, out_spans, 0u64, oh.count, "if-none-match")
+                    match inm_o {
+                        .Some(s) => match inm_v {
+                            .Some(sp) => assert std.bytes.eq(sp.slice(out_buf), s),
+                            .None => assert false,
+                        },
+                        .None => assert inm_v is .None,
+                    }
+                },
+                .StalePassthrough { matches: mv } => assert mv == matches,
+            }
+        },
+    }
+
+    // Revalidation differential check
+    let aro: RevalidatedPolicy = po.revalidated_policy(req2_o, res2_o, now + 5u64)
+    let arv: AfterResponseView = pv.after_response_into(
+        buf,
+        spans,
+        req2_v,
+        res2_v,
+        now + 5u64,
+        mut out_spans,
+        mut out_buf,
+    ) ?? {
+        assert false
+        return
+    }
+    assert aro.matches == arv.not_modified
+    assert aro.response.status == arv.status
+    assert aro.policy.is_storable() == arv.policy.is_storable()
+    assert aro.policy.max_age() == arv.policy.max_age()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Adversarial & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "fuzz_parsers_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(128u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let alphabet: [u8; 24] = [
+        0x20u8, 0x09u8, 0x2Cu8, 0x3Du8, 0x22u8, 0x5Cu8, 0x2Du8, 0x3Au8,
+        0x2Fu8, 0x2Au8, 0x2Bu8, 0x30u8, 0x39u8, 0x47u8, 0x4Du8, 0x54u8,
+        0x57u8, 0x61u8, 0x6Du8, 0x78u8, 0x00u8, 0x0Du8, 0x0Au8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(3u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(24u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+
+    let _ = parse_http_date(sl)
+    if parse_imf_fixdate(sl) is .Some(ts) {
+        assert parse_http_date(sl) == .Some(ts)
+    }
+    let _ = parse_rfc850_date(sl, RFC850_DEFAULT_REF_SECS)
+    let _ = parse_asctime_date(sl)
+    let _ = parse_rfc2822_date(sl)
+    let cc: CacheControl = parse_cache_control(sl)
+    let dirs: Vec<CacheDirective> = parse_cache_control_owned(sl)
+    if dirs.len() == 0u64 {
+        assert cc.is_empty()
+    }
+    let _ = parse_delta_seconds(sl)
+    let _ = parse_etag(sl)
+    assert !etag_strong_match(sl, "\"\"") || etag_weak_match(sl, "\"\"")
+    let _ = is_weak_etag(sl)
+    let _ = pragma_has_no_cache(sl)
+    let _ = vary_is_star(sl)
+    let _ = vary_contains_star(sl)
+    let ubuf: [u8; 128] = [0u8; 128]
+    let ulen: u64 = unescape_quoted_into(sl, mut ubuf) ?? 0u64
+    assert ulen <= sl.len()
+}
+
+test "adversarial_malformed_headers_overflows_and_hop_by_hop_injection" {
+    // Unterminated quoted-string with trailing backslash
+    let cc_bad: CacheControl = parse_cache_control("private=\"abc\\")
+    assert cc_bad.private()
+    let dirs_bad: Vec<CacheDirective> = parse_cache_control_owned("private=\"abc\\")
+    assert dirs_bad.len() == 1u64
+
+    // Huge Age + huge now saturates cleanly without trap/wrap
+    let res_huge: Response = Response.new(200u16)
+        .header("cache-control", "max-age=9999999999999999999999999999999")
+        .header("age", "18446744073709551610")
+        .header("date", "not-a-valid-date-at-all")
+        .header("expires", "also-garbage")
+        .header("connection", "x-injected, , , x-other")
+        .header("x-injected", "boom")
+        .header("x-other", "boom2")
+        .header("x-safe", "ok")
+    let p: CachePolicy = CachePolicy.new(Request.new(.Get, "/adv"), res_huge, 1_700_000_000u64)
+    assert p.is_storable()
+    assert p.max_age() == 0u64
+    assert p.age(1_700_000_100u64) == std.u64.MAX
+    assert p.time_to_live(1_700_000_100u64) == 0u64
+    assert p.is_stale(1_700_000_100u64)
+
+    let out: Response = p.response_headers(1_700_000_005u64)
+    assert !out.headers.contains("x-injected")
+    assert !out.headers.contains("x-other")
+    assert out.headers.get("x-safe") == .Some("ok")
+}

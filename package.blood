@@ -1,0 +1,33 @@
+/// Pure Blood zero-allocation RFC 9111 / RFC 7234 HTTP cache semantics engine
+/// (`Cache-Control`, `Vary`, `ETag`, `Age`, `Expires`, `Pragma`, `Warning`,
+/// HTTP-date, staleness, freshness lifetime, request/response cacheability,
+/// and conditional revalidation), with full semantic parity against Rust
+/// `http-cache-semantics 3.0.0`.
+///
+/// Features:
+/// - Divisionless zero-allocation RFC 9110 §5.6.7 + RFC 2822 HTTP-date parser
+///   and formatter (IMF-fixdate, RFC 850 with 50-year sliding window, ANSI C
+///   `asctime()`, and RFC 2822 numeric/obsolete timezones) proven under
+///   `@budget(max_heap_allocs: 0)`.
+/// - Zero-allocation `Cache-Control` parser, streaming iterator, bitflag model,
+///   builder, quoted-string unescaper, and canonical formatter supporting all
+///   RFC 9111 directives (`max-age`, `s-maxage`, `no-cache`, `no-store`,
+///   `must-revalidate`, `proxy-revalidate`, `public`, `private`, `no-transform`,
+///   `immutable`, `stale-while-revalidate`, `stale-if-error`, `max-stale`,
+///   `min-fresh`, `only-if-cached`, `must-understand`, cargo-cult directives,
+///   duplicate-conflict detection, and extension directives).
+/// - Zero-allocation RFC 9110 §8.8.3 `ETag` strong/weak/revalidation matching,
+///   `Vary`, `Connection`, `Warning`, and hop-by-hop header filtering.
+/// - Both ergonomic owned `CachePolicy` and zero-allocation `PolicyView` APIs
+///   (`new_options`, `is_storable`, `age`, `max_age`, `time_to_live`,
+///   `is_stale`, `before_request`, `revalidation_headers`, `revalidated_policy`,
+///   `after_response`, `response_headers`, `vary_matches`).
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "http_cache_policy"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

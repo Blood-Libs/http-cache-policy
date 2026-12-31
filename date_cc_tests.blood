@@ -1,0 +1,456 @@
+/// Unit tests for RFC 9110 §5.6.7 / RFC 2822 HTTP-date parsing & formatting,
+/// RFC 9111 `Cache-Control` parsing/building/formatting, and `ETag`/`Vary`/
+/// hop-by-hop helpers.
+namespace http_cache_policy
+
+// ---------------------------------------------------------------------------
+// 1. HTTP-Date & Divisionless Calendar Tests
+// ---------------------------------------------------------------------------
+
+test "http_date_imf_fixdate_canonical_rfc9110" {
+    // RFC 9110 §5.6.7 canonical example: Sun, 06 Nov 1994 08:49:37 GMT
+    let ts: i64 = parse_imf_fixdate("Sun, 06 Nov 1994 08:49:37 GMT") ?? -1i64
+    assert ts == 784_111_777i64
+    assert parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784_111_777i64)
+    assert format_imf_fixdate(784_111_777i64) == .Some("Sun, 06 Nov 1994 08:49:37 GMT")
+    assert format_rfc2822_utc(784_111_777i64) == .Some("Sun, 06 Nov 1994 08:49:37 +0000")
+
+    // Unix epoch
+    assert parse_imf_fixdate("Thu, 01 Jan 1970 00:00:00 GMT") == .Some(0i64)
+    assert format_imf_fixdate(0i64) == .Some("Thu, 01 Jan 1970 00:00:00 GMT")
+
+    // Modern timestamp: Wed, 21 Oct 2015 07:28:00 GMT
+    assert parse_imf_fixdate("Wed, 21 Oct 2015 07:28:00 GMT") == .Some(1_445_412_480i64)
+    assert format_imf_fixdate(1_445_412_480i64) == .Some("Wed, 21 Oct 2015 07:28:00 GMT")
+}
+
+test "http_date_leap_years_and_century_rules" {
+    // 2000 is leap (divisible by 400): Tue, 29 Feb 2000 12:00:00 GMT
+    assert is_leap_year(2000u64)
+    assert !is_leap_year(1900u64)
+    assert !is_leap_year(2100u64)
+    assert is_leap_year(2024u64)
+    assert is_leap_year(2400u64)
+
+    let feb29_2000: i64 = parse_imf_fixdate("Tue, 29 Feb 2000 12:00:00 GMT") ?? -1i64
+    assert feb29_2000 == 951_825_600i64
+    assert format_imf_fixdate(feb29_2000) == .Some("Tue, 29 Feb 2000 12:00:00 GMT")
+
+    let feb29_2024: i64 = parse_imf_fixdate("Thu, 29 Feb 2024 23:59:59 GMT") ?? -1i64
+    assert feb29_2024 == 1_709_251_199i64
+    assert format_imf_fixdate(feb29_2024) == .Some("Thu, 29 Feb 2024 23:59:59 GMT")
+
+    // Invalid Feb 29 in non-leap years must fail
+    assert parse_imf_fixdate("Wed, 29 Feb 2023 00:00:00 GMT") is .None
+    assert parse_imf_fixdate("Mon, 29 Feb 2100 00:00:00 GMT") is .None
+    assert parse_imf_fixdate("Thu, 29 Feb 1900 00:00:00 GMT") is .None
+}
+
+test "http_date_rfc850_and_50_year_sliding_window" {
+    // RFC 9110 §5.6.7 canonical RFC 850 example
+    assert parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT") == .Some(784_111_777i64)
+    // Default ref 2019-12-31T23:59:59Z -> 70..=99 maps to 1970..=1999, 00..=69 maps to 2000..=2069
+    assert parse_http_date("Thursday, 01-Jan-70 00:00:00 GMT") == .Some(0i64)
+    // 2026-12-31 is Thursday
+    let d26: i64 = parse_http_date("Thursday, 31-Dec-26 15:30:00 GMT") ?? -1i64
+    assert format_imf_fixdate(d26) == .Some("Thu, 31 Dec 2026 15:30:00 GMT")
+
+    // Sliding window anchored at 2026-06-15T00:00:00Z (cutoff = 2076-06-15T00:00:00Z)
+    let ref_2026: i64 = unix_secs_from_civil(2026u64, 6u64, 15u64, 0u64, 0u64, 0u64) ?? 0i64
+    // 2076-06-15T00:00:00Z is Monday -> within 50 years -> 2076
+    let on_cutoff: i64 = parse_rfc850_date("Monday, 15-Jun-76 00:00:00 GMT", ref_2026) ?? -1i64
+    let dt_on: CivilDateTime = civil_from_unix_secs(on_cutoff) ?? CivilDateTime {
+        year: 0u16, month: 0u8, day: 0u8, weekday: 0u8, hour: 0u8, minute: 0u8, second: 0u8,
+    }
+    assert dt_on.year == 2076u16
+    // 1976-06-15T00:00:01Z is Tuesday (1s past 2076-06-15T00:00:00Z -> shifts to 1976!)
+    let past_cutoff: i64 = parse_rfc850_date("Tuesday, 15-Jun-76 00:00:01 GMT", ref_2026) ?? -1i64
+    let dt_past: CivilDateTime = civil_from_unix_secs(past_cutoff) ?? CivilDateTime {
+        year: 0u16, month: 0u8, day: 0u8, weekday: 0u8, hour: 0u8, minute: 0u8, second: 0u8,
+    }
+    assert dt_past.year == 1976u16
+}
+
+test "http_date_asctime_and_rfc2822_formats" {
+    // ANSI C asctime() single-digit day (double space) and two-digit day
+    assert parse_http_date("Sun Nov  6 08:49:37 1994") == .Some(784_111_777i64)
+    assert parse_http_date("Wed Oct 21 07:28:00 2015") == .Some(1_445_412_480i64)
+
+    // RFC 2822 with +0000, numeric offset, US obs-zones, 1-digit day, no weekday
+    assert parse_http_date("Sun, 06 Nov 1994 08:49:37 +0000") == .Some(784_111_777i64)
+    assert parse_http_date("Sun, 6 Nov 1994 03:49:37 -0500") == .Some(784_111_777i64)
+    assert parse_http_date("Sun, 06 Nov 1994 03:49:37 EST") == .Some(784_111_777i64)
+    assert parse_http_date("06 Nov 1994 08:49:37 UT") == .Some(784_111_777i64)
+    assert parse_http_date("  Sun, 06 Nov 1994 08:49:37 GMT\t ") == .Some(784_111_777i64)
+}
+
+test "http_date_invalid_inputs_rejected" {
+    assert parse_http_date("") is .None
+    assert parse_http_date("0") is .None
+    assert parse_http_date("-1") is .None
+    // Wrong weekday (Nov 6, 1994 was Sunday, not Monday)
+    assert parse_imf_fixdate("Mon, 06 Nov 1994 08:49:37 GMT") is .None
+    assert parse_asctime_date("Mon Nov  6 08:49:37 1994") is .None
+    // Bad timezone / case / range
+    assert parse_imf_fixdate("Sun, 06 Nov 1994 08:49:37 UTC") is .None
+    assert parse_imf_fixdate("sun, 06 Nov 1994 08:49:37 GMT") is .None
+    assert parse_imf_fixdate("Sun, 06 Nov 1994 24:00:00 GMT") is .None
+    assert parse_imf_fixdate("Sun, 06 Nov 1994 08:60:00 GMT") is .None
+    assert parse_imf_fixdate("Sun, 06 Nov 1994 08:49:60 GMT") is .None
+    assert parse_imf_fixdate("Sun, 31 Apr 1994 08:49:37 GMT") is .None
+    assert parse_imf_fixdate("Sun, 00 Nov 1994 08:49:37 GMT") is .None
+    // Buffer too small
+    let tiny: [u8; 10] = [0u8; 10]
+    assert format_imf_fixdate_into(0i64, mut tiny) is .None
+    assert format_rfc2822_utc_into(0i64, mut tiny) is .None
+}
+
+test "http_date_divisionless_calendar_matches_std_time" {
+    let samples: [i64; 10] = [
+        0i64,
+        86_399i64,
+        86_400i64,
+        784_111_777i64,
+        951_782_400i64,
+        951_868_799i64,
+        1_709_164_800i64,
+        1_798_761_599i64,
+        2_524_608_000i64,
+        4_102_444_800i64,
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        let ts: i64 = samples[i]
+        let dt: CivilDateTime = civil_from_unix_secs(ts) ?? CivilDateTime {
+            year: 0u16, month: 0u8, day: 0u8, weekday: 0u8, hour: 0u8, minute: 0u8, second: 0u8,
+        }
+        let st: std.time.DateTime = std.time.utc(std.time.Timestamp { ns: ts * 1_000_000_000i64 })
+        assert dt.year.to_i32() == st.date.year
+        let sm: u8 = st.date.month
+        let sd: u8 = st.date.day
+        assert dt.month == sm
+        assert dt.day == sd
+        assert dt.hour == st.time.hour
+        assert dt.minute == st.time.minute
+        assert dt.second == st.time.second
+        let back: i64 = unix_secs_from_civil(
+            dt.year.to_u64(),
+            dt.month.to_u64(),
+            dt.day.to_u64(),
+            dt.hour.to_u64(),
+            dt.minute.to_u64(),
+            dt.second.to_u64(),
+        ) ?? -1i64
+        assert back == ts
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `Cache-Control` Parsing, Quoted Strings, Conflicts, Builder & Formatter
+// ---------------------------------------------------------------------------
+
+test "cache_control_all_standard_directives" {
+    let cc: CacheControl = parse_cache_control(
+        "Public, Max-Age=3600, s-maxage=7200, no-transform, immutable, stale-while-revalidate=60, stale-if-error=86400, must-understand",
+    )
+    assert cc.public()
+    assert !cc.private()
+    assert !cc.no_cache()
+    assert !cc.no_store()
+    assert cc.no_transform()
+    assert cc.immutable()
+    assert cc.must_understand()
+    assert cc.max_age == .Seconds(3600u64)
+    assert cc.s_maxage == .Seconds(7200u64)
+    assert cc.stale_while_revalidate == .Seconds(60u64)
+    assert cc.stale_if_error == .Seconds(86400u64)
+    assert !cc.has_invalid_duplicate()
+
+    let req_cc: CacheControl = parse_cache_control("max-stale, min-fresh=30, only-if-cached, max-age=120")
+    assert req_cc.only_if_cached()
+    assert req_cc.max_stale == .NoValue
+    assert req_cc.min_fresh == .Seconds(30u64)
+    assert req_cc.max_age == .Seconds(120u64)
+}
+
+test "cache_control_quoted_strings_and_escapes" {
+    // Commas and '=' inside quoted strings MUST NOT split directives
+    let raw: str = "private=\"Set-Cookie, X-Token=1\", no-cache=\"Authorization, \\\"X-Custom\\\"\", max-age=\"600\""
+    let cc: CacheControl = parse_cache_control(raw)
+    assert cc.private()
+    assert cc.no_cache()
+    assert cc.max_age == .Seconds(600u64)
+    assert !cc.has_invalid_duplicate()
+
+    let dirs: Vec<CacheDirective> = parse_cache_control_owned(raw)
+    assert dirs.len() == 3u64
+    assert dirs[0u64].name == "private"
+    assert dirs[0u64].value == .Some("Set-Cookie, X-Token=1")
+    assert dirs[1u64].name == "no-cache"
+    assert dirs[1u64].value == .Some("Authorization, \"X-Custom\"")
+    assert dirs[2u64].name == "max-age"
+    assert dirs[2u64].value == .Some("600")
+
+    let ubuf: [u8; 64] = [0u8; 64]
+    let ulen: u64 = unescape_quoted_into("a\\\"b\\\\c", mut ubuf) ?? 0u64
+    assert std.bytes.eq(ubuf[0u64..ulen], "a\"b\\c")
+}
+
+test "cache_control_duplicate_conflicts_raise_must_revalidate" {
+    // Conflicting duplicate max-age keeps first value and sets must-revalidate
+    let cc1: CacheControl = parse_cache_control("max-age=60, max-age=120")
+    assert cc1.max_age == .Seconds(60u64)
+    assert cc1.must_revalidate()
+    assert cc1.has_invalid_duplicate()
+
+    // Identical duplicate max-age is valid
+    let cc2: CacheControl = parse_cache_control("max-age=60, max-age=60")
+    assert cc2.max_age == .Seconds(60u64)
+    assert !cc2.must_revalidate()
+    assert !cc2.has_invalid_duplicate()
+
+    // Cross-header conflict
+    let lines: [str; 2] = ["max-age=300", "max-age=600"]
+    let cc3: CacheControl = parse_cache_control_list(lines)
+    assert cc3.max_age == .Seconds(300u64)
+    assert cc3.must_revalidate()
+    assert cc3.has_invalid_duplicate()
+
+    // Conflicting extension directives
+    let cc4: CacheControl = parse_cache_control("x-edge=1, x-edge=2")
+    assert cc4.must_revalidate()
+    assert cc4.has_invalid_duplicate()
+}
+
+test "cache_control_invalid_and_overflow_delta_values" {
+    let cc1: CacheControl = parse_cache_control("max-age=-10, s-maxage=abc, min-fresh=99999999999999999999999")
+    assert cc1.max_age == .Invalid
+    assert cc1.s_maxage == .Invalid
+    assert cc1.min_fresh == .Invalid
+    assert cc1.max_age.is_present()
+    assert cc1.max_age.seconds() is .None
+
+    let cc2: CacheControl = parse_cache_control("max-age, s-maxage")
+    assert cc2.max_age == .NoValue
+    assert cc2.s_maxage == .NoValue
+
+    let cc3: CacheControl = parse_cache_control("max-age=18446744073709551615")
+    assert cc3.max_age == .Seconds(std.u64.MAX)
+
+    let cc4: CacheControl = parse_cache_control("max-age=18446744073709551616")
+    assert cc4.max_age == .Invalid
+}
+
+test "cache_control_builder_and_canonical_formatter" {
+    let cc: CacheControl = CacheControl.empty()
+        .with_public()
+        .with_max_age(300u64)
+        .with_s_maxage(600u64)
+        .with_stale_while_revalidate(30u64)
+        .with_immutable()
+    let formatted: str = format_cache_control(cc)
+    assert formatted == "public, immutable, max-age=300, s-maxage=600, stale-while-revalidate=30"
+    let reparsed: CacheControl = parse_cache_control(formatted)
+    assert reparsed == cc
+}
+
+// ---------------------------------------------------------------------------
+// 3. `ETag`, `Vary`, `Pragma`, and Hop-by-Hop Helpers
+// ---------------------------------------------------------------------------
+
+test "etag_parsing_and_weak_strong_comparison" {
+    let s1: EntityTag = parse_etag("\"xyzzy\"") ?? EntityTag { weak: true, opaque_start: 0u64, opaque_end: 0u64 }
+    assert !s1.weak
+    assert s1.opaque_start == 1u64 && s1.opaque_end == 6u64
+
+    let w1: EntityTag = parse_etag("  W/\"xyzzy\"  ") ?? EntityTag { weak: false, opaque_start: 0u64, opaque_end: 0u64 }
+    assert w1.weak
+
+    // Case-sensitive W/ only; lowercase w/ is invalid per RFC 9110 §8.8.3
+    assert parse_etag("w/\"xyzzy\"") is .None
+    assert parse_etag("xyzzy") is .None
+    assert parse_etag("\"unterminated") is .None
+    assert parse_etag("\"has space\"") is .None
+
+    // RFC 9110 §8.8.3.2 comparison matrix
+    assert etag_strong_match("\"a\"", "\"a\"")
+    assert !etag_strong_match("W/\"a\"", "\"a\"")
+    assert !etag_strong_match("W/\"a\"", "W/\"a\"")
+    assert !etag_strong_match("\"a\"", "\"b\"")
+
+    assert etag_weak_match("\"a\"", "\"a\"")
+    assert etag_weak_match("W/\"a\"", "\"a\"")
+    assert etag_weak_match("W/\"a\"", "W/\"a\"")
+    assert !etag_weak_match("\"a\"", "\"b\"")
+
+    assert is_weak_etag("W/\"123\"")
+    assert is_weak_etag("  W/\"123\"")
+    assert !is_weak_etag("\"123\"")
+}
+
+test "hop_by_hop_pragma_vary_and_status_tables" {
+    assert is_hop_by_hop_header("Connection")
+    assert is_hop_by_hop_header("KEEP-ALIVE")
+    assert is_hop_by_hop_header("Proxy-Authenticate")
+    assert is_hop_by_hop_header("Proxy-Authorization")
+    assert is_hop_by_hop_header("TE")
+    assert is_hop_by_hop_header("Trailer")
+    assert is_hop_by_hop_header("Transfer-Encoding")
+    assert is_hop_by_hop_header("Upgrade")
+    assert is_hop_by_hop_header("Date")
+    assert !is_hop_by_hop_header("Cache-Control")
+    assert !is_hop_by_hop_header("ETag")
+
+    assert is_excluded_from_revalidation_update("Content-Length")
+    assert is_excluded_from_revalidation_update("Content-Encoding")
+    assert is_excluded_from_revalidation_update("Transfer-Encoding")
+    assert is_excluded_from_revalidation_update("Content-Range")
+    assert !is_excluded_from_revalidation_update("Cache-Control")
+
+    assert pragma_has_no_cache("no-cache")
+    assert pragma_has_no_cache("foo, NO-CACHE, bar")
+    assert !pragma_has_no_cache("no-store")
+
+    assert vary_is_star("*")
+    assert vary_is_star(" * ")
+    assert !vary_is_star("Accept-Encoding")
+    assert vary_contains_star("Accept-Encoding, *")
+
+    assert is_status_understood(200u16)
+    assert is_status_understood(302u16)
+    assert !is_status_understood(206u16)
+    assert !is_status_understood(500u16)
+    assert is_status_cacheable_by_default(200u16)
+    assert is_status_cacheable_by_default(404u16)
+    assert !is_status_cacheable_by_default(302u16)
+}
+
+test "http_date_all_weekdays_and_months_roundtrip" {
+    // 12 dates covering every month Jan..Dec and every weekday Sun..Sat across 2024
+    let dates: [str; 12] = [
+        "Mon, 01 Jan 2024 00:00:00 GMT",
+        "Thu, 29 Feb 2024 12:34:56 GMT",
+        "Fri, 15 Mar 2024 08:00:00 GMT",
+        "Tue, 30 Apr 2024 23:59:59 GMT",
+        "Wed, 01 May 2024 01:02:03 GMT",
+        "Sun, 30 Jun 2024 18:45:00 GMT",
+        "Thu, 04 Jul 2024 14:20:10 GMT",
+        "Sat, 31 Aug 2024 09:15:30 GMT",
+        "Mon, 02 Sep 2024 11:11:11 GMT",
+        "Thu, 31 Oct 2024 22:22:22 GMT",
+        "Sat, 30 Nov 2024 05:05:05 GMT",
+        "Tue, 31 Dec 2024 23:59:59 GMT",
+    ]
+    let seen_wd: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let ts: i64 = parse_imf_fixdate(dates[i]) ?? -1i64
+        assert ts > 0i64
+        assert format_imf_fixdate(ts) == .Some(dates[i].clone())
+        let dt: CivilDateTime = civil_from_unix_secs(ts) ?? CivilDateTime {
+            year: 0u16, month: 0u8, day: 0u8, weekday: 0u8, hour: 0u8, minute: 0u8, second: 0u8,
+        }
+        seen_wd = seen_wd | (1u8 << dt.weekday)
+        i += 1u64
+    }
+    assert seen_wd == 0x7Fu8
+}
+
+test "http_date_pre_epoch_and_far_future_years" {
+    // Pre-epoch: Wed, 31 Dec 1969 23:59:59 GMT == -1
+    assert parse_imf_fixdate("Wed, 31 Dec 1969 23:59:59 GMT") == .Some(-1i64)
+    assert format_imf_fixdate(-1i64) == .Some("Wed, 31 Dec 1969 23:59:59 GMT")
+
+    // Year 1900 non-leap: Thu, 01 Mar 1900 00:00:00 GMT
+    let y1900: i64 = parse_imf_fixdate("Thu, 01 Mar 1900 00:00:00 GMT") ?? 0i64
+    assert y1900 < 0i64
+    assert format_imf_fixdate(y1900) == .Some("Thu, 01 Mar 1900 00:00:00 GMT")
+
+    // Far future: Fri, 31 Dec 9999 23:59:59 GMT
+    assert parse_imf_fixdate("Fri, 31 Dec 9999 23:59:59 GMT") == .Some(MAX_HTTP_UNIX_SECS)
+    assert format_imf_fixdate(MAX_HTTP_UNIX_SECS) == .Some("Fri, 31 Dec 9999 23:59:59 GMT")
+    assert civil_from_unix_secs(MAX_HTTP_UNIX_SECS + 1i64) is .None
+    assert civil_from_unix_secs(MIN_HTTP_UNIX_SECS - 1i64) is .None
+}
+
+test "http_date_rfc2822_all_us_timezones_and_offsets" {
+    let base: i64 = 784_111_777i64 // Sun, 06 Nov 1994 08:49:37 GMT
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 04:49:37 EDT") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 03:49:37 CDT") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 02:49:37 CST") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 02:49:37 MDT") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 01:49:37 MST") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 01:49:37 PDT") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 00:49:37 PST") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 14:19:37 +0530") == .Some(base)
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 08:49:37 +2500") is .None
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 08:49:37 +0060") is .None
+    assert parse_rfc2822_date("Sun, 06 Nov 1994 08:49:37 ZZZ") is .None
+}
+
+test "cache_control_iter_whitespace_and_empty_segments" {
+    let raw: str = " , , \t max-age = 42 , , public , \t s-maxage = 99 , "
+    let it: CacheControlIter = CacheControlIter.new()
+    let count: u64 = 0u64
+    loop {
+        let .Some(_) = it.next(raw) else { break }
+        count += 1u64
+    }
+    assert count == 3u64
+    let cc: CacheControl = parse_cache_control(raw)
+    assert cc.public()
+    assert cc.max_age == .Seconds(42u64)
+    assert cc.s_maxage == .Seconds(99u64)
+}
+
+test "cache_control_quoted_edge_cases_and_buffer_bounds" {
+    let dirs: Vec<CacheDirective> = parse_cache_control_owned("ext=\"\", foo=\"a,b=c\", bare")
+    assert dirs.len() == 3u64
+    assert dirs[0u64].value == .Some("")
+    assert dirs[1u64].value == .Some("a,b=c")
+    assert dirs[2u64].value is .None
+
+    let tiny: [u8; 3] = [0u8; 3]
+    assert unescape_quoted_into("abcdef", mut tiny) is .None
+    let cc: CacheControl = CacheControl.empty().with_public().with_max_age(3600u64)
+    assert format_cache_control_into(cc, mut tiny) is .None
+}
+
+test "etag_revalidation_weak_prefix_matrix" {
+    assert etag_matches_revalidation(.Some("\"a\""), .Some("\"a\""))
+    assert etag_matches_revalidation(.Some("W/\"a\""), .Some("\"a\""))
+    assert etag_matches_revalidation(.Some("\"a\""), .Some("W/\"a\""))
+    assert etag_matches_revalidation(.Some("W/\"a\""), .Some("W/\"a\""))
+    assert etag_matches_revalidation(.Some("  W/\"a\" "), .Some(" \"a\" "))
+    assert etag_matches_revalidation(.Some("W/W/\"a\""), .Some("\"a\""))
+    assert !etag_matches_revalidation(.Some("\"a\""), .Some("\"b\""))
+    assert !etag_matches_revalidation(.None, .Some("\"a\""))
+    assert !etag_matches_revalidation(.Some("\"a\""), .None)
+}
+
+test "headers_owned_operations_and_methods" {
+    let h: Headers = Headers.new()
+    assert h.is_empty()
+    h.append("X-Test", "one")
+    h.append("x-test", "two")
+    assert h.len() == 2u64
+    assert h.get("X-TEST") == .Some("one")
+    assert h.get_all("x-test").len() == 2u64
+    h.set("X-Test", "only")
+    assert h.len() == 1u64
+    assert h.get("x-test") == .Some("only")
+    h.remove("X-TEST")
+    assert h.is_empty()
+
+    assert Method.parse("GET") == .Get && Method.as_str(.Get) == "GET"
+    assert Method.parse("HEAD") == .Head && Method.as_str(.Head) == "HEAD"
+    assert Method.parse("POST") == .Post && Method.as_str(.Post) == "POST"
+    assert Method.parse("PUT") == .Put && Method.as_str(.Put) == "PUT"
+    assert Method.parse("DELETE") == .Delete && Method.as_str(.Delete) == "DELETE"
+    assert Method.parse("OPTIONS") == .Options && Method.as_str(.Options) == "OPTIONS"
+    assert Method.parse("PATCH") == .Patch && Method.as_str(.Patch) == "PATCH"
+    assert Method.parse("CONNECT") == .Connect && Method.as_str(.Connect) == "CONNECT"
+    assert Method.parse("TRACE") == .Trace && Method.as_str(.Trace) == "TRACE"
+    assert Method.parse("PURGE") == .Other && Method.as_str(.Other) == "OTHER"
+}
