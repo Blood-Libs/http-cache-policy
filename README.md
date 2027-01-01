@@ -1,8 +1,18 @@
 # `http_cache_policy` — Pure Blood Zero-Alloc RFC 9111 HTTP Cache Policy Engine
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/http-cache-policy@v0.1.0 --name http_cache_policy` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/http-cache-policy/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/http-cache-policy/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/http-cache-policy@v0.1.0 --name http_cache_policy`
+> **Docs & Benchmarks:** [blood-libs.github.io/http-cache-policy/](https://blood-libs.github.io/http-cache-policy/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.214 ms | 1.247 ms | **Blood 5.84× faster** |
+| WASM32 `Oz` gz | 19.1 KiB | 55.4 KiB | -66% |
+| Native ELF / RSS | 239.9 KiB / 2164 KiB | 452.8 KiB / 2456 KiB | -47% ELF |
+| LLVM Tests | 60/60 passed (1.07s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room, sans-I/O, zero-allocation **RFC 9111 / RFC 7234** HTTP caching
 semantics engine in pure **Blood `v0.0.26`**, with full bit-for-bit parity
