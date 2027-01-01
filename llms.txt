@@ -24,3 +24,6 @@
 - `headers.blood` (407 LOC, 3 pub fn, 10 pub types)
 - `http_date.blood` (737 LOC, 16 pub fn, 6 pub types)
 - `policy.blood` (1996 LOC, 0 pub fn, 13 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
