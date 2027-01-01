@@ -1,0 +1,26 @@
+# http-cache-policy (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep RFC 9111 / RFC 7234 HTTP Cache-Control, Vary, ETag, Age, Expires & conditional revalidation policy engine: @budget(max_heap_allocs: 0) PolicyView & 100% http-cache-semantics 3.0.0 parity
+
+- Version: v0.1.0
+- Package name: http_cache_policy
+- Install: `blood pkg add github:Blood-Libs/http-cache-policy@v0.1.0 --name http_cache_policy`
+- License: BSD-2-Clause
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/http-cache-policy
+- Docs: https://blood-libs.github.io/http-cache-policy/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.214 ms vs Rust 1.247 ms (5.84x Rust/Blood)
+- WASM32: Blood 0.327 ms vs Rust 1.892 ms
+- Native ELF: Blood 239.9 KiB vs Rust 452.8 KiB (-47%)
+- Peak RSS: Blood 2164 KiB vs Rust 2456 KiB (-12%)
+
+## Modules (5 source files, 6173 LOC, 44 pub fn)
+- `cache_control.blood` (889 LOC, 7 pub fn, 19 pub types)
+- `etag_vary.blood` (325 LOC, 18 pub fn, 1 pub types)
+- `headers.blood` (407 LOC, 3 pub fn, 10 pub types)
+- `http_date.blood` (737 LOC, 16 pub fn, 6 pub types)
+- `policy.blood` (1996 LOC, 0 pub fn, 13 pub types)
